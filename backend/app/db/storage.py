@@ -6,15 +6,30 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from app.models.schemas import AttackChain, Topology
+
+
+def _default_sqlite_path() -> str:
+    env_path = os.getenv("SQLITE_PATH")
+    if env_path:
+        return env_path
+    if getattr(sys, "frozen", False):
+        base = os.getenv("LOCALAPPDATA") or str(Path.home())
+        data_dir = Path(base) / "EnterpriseCyberRange"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        return str(data_dir / "cyber_range.db")
+    return os.path.join(os.path.dirname(__file__), "cyber_range.db")
 
 
 class CyberRangeRepository:
     def __init__(self, db_path: Optional[str] = None):
         self.database_url = os.getenv("DATABASE_URL", "")
-        self.db_path = db_path or os.getenv("SQLITE_PATH", os.path.join(os.path.dirname(__file__), "cyber_range.db"))
+        self.db_path = db_path or _default_sqlite_path()
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
         self._use_postgres = self.database_url.startswith("postgresql")
         self._pg_engine = None
         if self._use_postgres:

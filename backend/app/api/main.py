@@ -6,12 +6,17 @@ DefenseEngine, SocEngine, RiskEngine, AcademyEngine, and Repository to the UI.
 from __future__ import annotations
 import asyncio
 import copy
+import os
+import sys
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.db.storage import CyberRangeRepository
@@ -908,3 +913,41 @@ async def simulation_websocket(websocket: WebSocket, sim_id: str):
         rt.ws_manager.disconnect(websocket)
     except Exception:
         rt.ws_manager.disconnect(websocket)
+
+
+# =============================================================================
+# STATIC FRONTEND SPA SERVING (single-server / standalone EXE mode)
+# =============================================================================
+def _resolve_frontend_dist() -> Optional[Path]:
+    candidates: List[Path] = []
+    env_dir = os.getenv("FRONTEND_DIST_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "frontend_dist")
+    candidates.append(Path(__file__).resolve().parents[3] / "frontend" / "dist")
+    for cand in candidates:
+        if (cand / "index.html").is_file():
+            return cand
+    return None
+
+
+_FRONTEND_DIST = _resolve_frontend_dist()
+if _FRONTEND_DIST:
+    _assets_dir = _FRONTEND_DIST / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="frontend_assets")
+
+    @app.get("/", include_in_schema=False)
+    def serve_spa_root():
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_fallback(full_path: str):
+        if full_path.startswith("api/") or full_path.startswith("ws/"):
+            raise HTTPException(status_code=404, detail="Endpoint non trovato")
+        target = (_FRONTEND_DIST / full_path).resolve()
+        if str(target).startswith(str(_FRONTEND_DIST.resolve())) and target.is_file():
+            return FileResponse(str(target))
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))

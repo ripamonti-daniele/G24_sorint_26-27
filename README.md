@@ -21,6 +21,19 @@ Piattaforma interattiva full-stack per la simulazione deterministica di infrastr
 
 ---
 
+## Avvio Rapido in 1 Solo Step (Consigliato su Windows)
+
+- **Opzione A — Eseguibile Standalone (`EnterpriseCyberRange.exe`)**:
+  Fai doppio clic su `EnterpriseCyberRange.exe` (oppure avvia `Start-CyberRange.bat`). Avvia automaticamente server API, WebSocket e interfaccia web su `http://127.0.0.1:8000` aprendo il browser senza dover installare Node.js o avviare più terminali.
+- **Opzione B — Installazione con Collegamenti Desktop / Menu Start**:
+  Fai doppio clic su `Install-EnterpriseCyberRange.bat` (o esegui `EnterpriseCyberRange.exe --install`) per installare l'app in `%LOCALAPPDATA%\Programs\EnterpriseCyberRange` con collegamenti diretti su Desktop e Menu Start.
+- **Opzione C — Rigenerare l'eseguibile da sorgente**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+  ```
+
+---
+
 ## Avvio Rapido Locale (Sviluppo)
 
 ### 1. Backend (FastAPI + SQLite di fallback automatico)
