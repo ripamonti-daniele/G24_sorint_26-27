@@ -58,6 +58,11 @@ class CyberRangeRepository:
         raw_url = os.getenv("DATABASE_URL", "").strip()
         if raw_url.startswith("postgres://"):
             raw_url = "postgresql://" + raw_url[len("postgres://"):]
+        if raw_url.startswith("postgresql://"):
+            try:
+                import psycopg  # noqa: F401
+            except ImportError:
+                raw_url = "postgresql+psycopg2://" + raw_url[len("postgresql://"):]
         self.database_url = raw_url
         self.db_path = db_path or _default_sqlite_path()
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
