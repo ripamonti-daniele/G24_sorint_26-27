@@ -1,0 +1,450 @@
+"""
+Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 12 + API/WS)
+"""
+from __future__ import annotations
+import os
+import sys
+import tempfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+# Ensure backend root is importable
+BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
+
+# Use isolated temp SQLite database for tests
+TEST_DB_FD, TEST_DB_PATH = tempfile.mkstemp(suffix=".db")
+os.close(TEST_DB_FD)
+os.environ["SQLITE_PATH"] = TEST_DB_PATH
+os.environ["DATABASE_URL"] = ""
+
+from app.api import main as api_main
+from app.engines.attack_catalog import ATTACK_CATALOG, PREBUILT_ATTACK_CHAINS
+from app.engines.defense_engine import default_defenses
+from app.engines.network_engine import NetworkEngine
+from app.engines.simulation_engine import SimulationEngine
+from app.models.device_catalog import DEVICE_CATALOG
+from app.models.schemas import (
+    Device,
+    DeviceCategory,
+    DeviceProtections,
+    DeviceStatus,
+    FirewallRule,
+    NetworkLink,
+    RouteEntry,
+    ServiceEntry,
+    Topology,
+    VlanConfig,
+)
+from app.topologies.sorint_msp import build_sorint_msp_topology
+
+
+@pytest.fixture(autouse=True)
+def reset_runtime_per_test():
+    api_main.runtime = api_main.AppRuntime()
+    yield
+
+
+def _make_custom_lab_topology() -> Topology:
+    return Topology(
+        id="custom-lab-01",
+        name="Custom Lab Net",
+        tenants=["sorint-core"],
+        vlans=[
+            VlanConfig(vlan_id=20, name="Users", subnet="10.20.0.0/24", gateway="10.20.0.1", zone="LAN"),
+            VlanConfig(vlan_id=30, name="Servers", subnet="10.30.0.0/24", gateway="10.30.0.1", zone="DC"),
+        ],
+        devices=[
+            Device(
+                id="pc-1", name="Lab PC", device_type="desktop_pc", category=DeviceCategory.ENDPOINT,
+                ip="10.20.0.10", subnet="10.20.0.0/24", gateway="10.20.0.1", vlan_id=20,
+                services=[ServiceEntry(name="SMB", port=445)],
+            ),
+            Device(
+                id="sw-1", name="Lab Switch L2", device_type="switch_l2", category=DeviceCategory.NETWORK,
+                ip="10.20.0.2", subnet="10.20.0.0/24", gateway="10.20.0.1", vlan_id=20,
+                allowed_vlans=[20],
+            ),
+            Device(
+                id="rtr-1", name="Lab Router", device_type="router", category=DeviceCategory.NETWORK,
+                ip="10.20.0.1", subnet="10.20.0.0/24", vlan_id=10,
+                routes=[
+                    RouteEntry(destination="10.20.0.0/24", next_hop="sw-1"),
+                    RouteEntry(destination="10.30.0.0/24", next_hop="srv-1"),
+                ],
+            ),
+            Device(
+                id="srv-1", name="Lab Web Server", device_type="web_server", category=DeviceCategory.SERVER,
+                ip="10.30.0.10", subnet="10.30.0.0/24", gateway="10.30.0.1", vlan_id=30,
+                services=[ServiceEntry(name="HTTPS", port=443), ServiceEntry(name="SMB", port=445)],
+            ),
+        ],
+        links=[
+            NetworkLink(id="L1", source="pc-1", target="sw-1", vlan_ids=[20]),
+            NetworkLink(id="L2", source="sw-1", target="rtr-1", vlan_ids=[20]),
+            NetworkLink(id="L3", source="rtr-1", target="srv-1", vlan_ids=[30]),
+        ],
+        defenses=default_defenses(protected_preset=False),
+    )
+
+
+def test_01_create_network_with_pc_switch_router_server():
+    """TEST 1: Creazione di una rete con PC, switch, router e server."""
+    topo = _make_custom_lab_topology()
+    with TestClient(api_main.app) as client:
+        res = client.post("/api/topologies?activate=true", json=topo.model_dump())
+        assert res.status_code == 200
+        active = client.get("/api/topologies/active").json()["topology"]
+        types = {d["device_type"] for d in active["devices"]}
+        assert {"desktop_pc", "switch_l2", "router", "web_server"} <= types
+        assert len(active["links"]) == 3
+
+
+def test_02_configure_subnets_and_vlans():
+    """TEST 2: Configurazione di subnet e VLAN (isolamento senza L3 vs instradamento L3 e VLAN isolate)."""
+    topo = _make_custom_lab_topology()
+    # Add second PC in VLAN 99 on same L2 switch without L3 path between them
+    pc2 = Device(
+        id="pc-2", name="Lab PC VLAN99", device_type="desktop_pc", category=DeviceCategory.ENDPOINT,
+        ip="10.99.0.10", subnet="10.99.0.0/24", gateway="10.99.0.1", vlan_id=99,
+    )
+    topo.devices.append(pc2)
+    topo.links.append(NetworkLink(id="L4", source="pc-2", target="sw-1", vlan_ids=[99]))
+    ne = NetworkEngine(topo)
+
+    # pc-1 (VLAN 20) -> pc-2 (VLAN 99) only passes through sw-1 (L2) -> MUST FAIL
+    res_l2 = ne.check_reachability("pc-1", "pc-2", port=445)
+    assert res_l2.reachable is False
+    assert "Layer 3" in res_l2.reason or "VLAN" in res_l2.reason
+
+    # pc-1 (VLAN 20) -> srv-1 (VLAN 30) passes through rtr-1 (L3) -> MUST SUCCEED
+    res_l3 = ne.check_reachability("pc-1", "srv-1", port=443)
+    assert res_l3.reachable is True
+    assert 20 in res_l3.crossed_vlans and 30 in res_l3.crossed_vlans
+
+    # Mark VLAN 20 as isolated -> pc-1 -> srv-1 MUST FAIL
+    topo.vlans[0].isolated = True
+    ne.refresh()
+    res_iso = ne.check_reachability("pc-1", "srv-1", port=443)
+    assert res_iso.reachable is False
+    assert "isolata" in res_iso.reason
+
+
+def test_03_verify_device_communication_and_firewall():
+    """TEST 3: Verifica della comunicazione tra dispositivi (porte, rotte, gateway, firewall)."""
+    topo = build_sorint_msp_topology(protected_preset=False)
+    ne = NetworkEngine(topo)
+
+    # Internet -> web-dmz via ngfw-01 & waf-01 on 443 MUST succeed
+    ok = ne.check_reachability("internet", "web-dmz", port=443, protocol="TCP")
+    assert ok.reachable is True
+
+    # Internet -> srv-db directly on 5432 MUST be blocked by FW-99
+    blocked = ne.check_reachability("internet", "srv-db", port=5432, protocol="TCP")
+    assert blocked.reachable is False
+    assert blocked.blocked_by == "ngfw-01"
+
+    # Remove default gateway from pc-corp-01 -> cross-VLAN traffic to srv-file MUST fail
+    pc = next(d for d in topo.devices if d.id == "pc-corp-01")
+    pc.gateway = None
+    res_nogw = ne.check_reachability("pc-corp-01", "srv-file", port=445)
+    assert res_nogw.reachable is False
+    assert "Gateway" in res_nogw.reason
+
+
+def test_04_ddos_simulation_causes_service_unavailability():
+    """TEST 4: Avvio di una simulazione DDoS e osservazione dell'indisponibilità del servizio."""
+    with TestClient(api_main.app) as client:
+        res = client.post("/api/simulation/start-attack", json={
+            "attack_id": "ddos_volumetric",
+            "source_device_id": "internet",
+            "target_device_id": "web-dmz",
+            "mode": "run",
+            "reset_first": True,
+        })
+        assert res.status_code == 200
+        state = res.json()
+        assert state["status"] == "completed"
+        web_dmz = next(d for d in state["topology"]["devices"] if d["id"] == "web-dmz")
+        assert web_dmz["status"] == "down"
+        assert web_dmz["availability"] == 0.0
+
+        risk = state["risk_report"]
+        assert risk["unavailable_services"] >= 1
+        assert risk["estimated_cost_eur"] > 0
+        portal_row = next(s for s in risk["service_rows"] if s["service_id"] == "svc-portal")
+        assert portal_row["status"] == "unavailable"
+
+
+def test_05_ransomware_propagation_across_reachable_resources():
+    """TEST 5: Avvio di un ransomware simulato e verifica della propagazione attraverso le risorse raggiungibili."""
+    with TestClient(api_main.app) as client:
+        res = client.post("/api/simulation/start-attack", json={
+            "attack_id": "ransomware",
+            "source_device_id": "ws-admin",
+            "target_device_id": "srv-file",
+            "mode": "run",
+            "reset_first": True,
+        })
+        assert res.status_code == 200
+        state = res.json()
+        encrypted = [d for d in state["topology"]["devices"] if d["status"] == "encrypted"]
+        # Initial target srv-file + reachable SMB/RDP/WinRM neighbors get encrypted
+        assert len(encrypted) >= 3
+        # Immutable Backup Vault MUST remain healthy
+        vault = next(d for d in state["topology"]["devices"] if d["id"] == "vault-imm")
+        assert vault["status"] == "healthy"
+        prop_events = [e for e in state["events"] if e["event_type"] == "propagation"]
+        assert len(prop_events) >= 2
+
+
+def test_06_network_segmentation_reduces_propagation():
+    """TEST 6: Attivazione della segmentazione e verifica della riduzione della propagazione."""
+    with TestClient(api_main.app) as client:
+        # Run baseline ransomware from Corporate PC (VLAN 20) targeting srv-file (VLAN 30)
+        res_unseg = client.post("/api/simulation/start-attack", json={
+            "attack_id": "ransomware",
+            "source_device_id": "pc-corp-01",
+            "target_device_id": "srv-file",
+            "mode": "run",
+            "reset_first": True,
+        }).json()
+        unseg_comp = res_unseg["risk_report"]["compromised_devices"]
+        assert unseg_comp >= 3
+
+        # Enable Network Segmentation defense -> inter-VLAN SMB 445 from VLAN 20 is blocked
+        client.put("/api/defenses/network_segmentation", json={"enabled": True, "level": 3})
+        res_seg = client.post("/api/simulation/start-attack", json={
+            "attack_id": "ransomware",
+            "source_device_id": "pc-corp-01",
+            "target_device_id": "srv-file",
+            "mode": "run",
+            "reset_first": True,
+        }).json()
+        seg_comp = res_seg["risk_report"]["compromised_devices"]
+        assert seg_comp == 0
+        assert seg_comp < unseg_comp
+
+
+def test_07_soc_detects_attack_and_opens_incident():
+    """TEST 7: Rilevamento di un attacco attraverso il SOC."""
+    with TestClient(api_main.app) as client:
+        client.post("/api/simulation/start-attack", json={
+            "attack_id": "kerberoasting",
+            "source_device_id": "pc-corp-01",
+            "target_device_id": "dc-01",
+            "mode": "run",
+            "reset_first": True,
+        })
+        soc = client.get("/api/soc/overview").json()
+        assert len(soc["alerts"]) >= 1
+        assert len(soc["system_logs"]) >= 1
+        alert_id = soc["alerts"][0]["id"]
+
+        inc_res = client.post("/api/soc/incidents", json={
+            "title": "Kerberoasting su Domain Controller dc-01",
+            "alert_ids": [alert_id],
+            "severity": "critical",
+        })
+        assert inc_res.status_code == 200
+        inc = inc_res.json()["incident"]
+        assert inc["status"] == "investigating"
+        assert "dc-01" in inc["affected_devices"]
+
+
+def test_08_soc_isolates_compromised_device_and_blocks_chain():
+    """TEST 8: Isolamento di un dispositivo compromesso (ferma il proseguimento della catena e ripristino)."""
+    with TestClient(api_main.app) as client:
+        # Step 1 of MSP compromise chain compromises ws-admin
+        step1 = client.post("/api/simulation/start-chain", json={
+            "chain_id": "chain_msp_compromise",
+            "mode": "step",
+            "reset_first": True,
+        }).json()
+        ws = next(d for d in step1["topology"]["devices"] if d["id"] == "ws-admin")
+        assert ws["status"] == "compromised"
+
+        # SOC Analyst immediately isolates ws-admin
+        iso = client.post("/api/soc/actions/isolate", json={"device_id": "ws-admin"}).json()
+        assert iso["ok"] is True
+        assert iso["status"] == "isolated"
+
+        # Continue running remaining steps of the chain -> all subsequent steps pivoting from ws-admin fail
+        while True:
+            st = client.post("/api/simulation/step").json()
+            if st["status"] == "completed":
+                break
+        srv_rmm = next(d for d in st["topology"]["devices"] if d["id"] == "srv-rmm")
+        srv_file = next(d for d in st["topology"]["devices"] if d["id"] == "srv-file")
+        assert srv_rmm["status"] == "healthy"
+        assert srv_file["status"] == "healthy"
+
+        # Restore ws-admin from backup
+        rst = client.post("/api/soc/actions/restore", json={"device_id": "ws-admin"}).json()
+        assert rst["ok"] is True
+
+
+def test_09_compare_protected_vs_unprotected_network():
+    """TEST 9: Confronto tra una rete protetta e una non protetta (Config A vs Config B)."""
+    with TestClient(api_main.app) as client:
+        res = client.post("/api/simulation/compare", json={
+            "attack_id": "ransomware",
+            "source_device_id": "ws-admin",
+            "target_device_id": "srv-file",
+        })
+        assert res.status_code == 200
+        cmp_data = res.json()
+        assert cmp_data["config_a_report"]["compromised_devices"] >= 3
+        assert cmp_data["config_b_report"]["compromised_devices"] == 0
+        assert cmp_data["devices_saved"] >= 3
+        assert cmp_data["cost_saved_eur"] > 0
+        assert cmp_data["mttd_improvement_hours"] > 0
+
+
+def test_10_save_and_load_topology_persistence():
+    """TEST 10: Salvataggio, duplicazione e caricamento di una topologia."""
+    topo = _make_custom_lab_topology()
+    topo.id = "persisted-topo-test"
+    topo.name = "Topologia Persistita Test"
+    with TestClient(api_main.app) as client:
+        save_res = client.post("/api/topologies?activate=false", json=topo.model_dump())
+        assert save_res.status_code == 200
+
+        dup_res = client.post("/api/topologies/persisted-topo-test/duplicate", json={"name": "Topologia Duplicata"})
+        assert dup_res.status_code == 200
+        dup_id = dup_res.json()["topology"]["id"]
+
+        load_res = client.post(f"/api/topologies/load/{dup_id}")
+        assert load_res.status_code == 200
+        assert load_res.json()["topology"]["name"] == "Topologia Duplicata"
+
+        listing = client.get("/api/topologies").json()["topologies"]
+        ids = {t["id"] for t in listing}
+        assert "persisted-topo-test" in ids and dup_id in ids
+
+
+def test_11_academy_quiz_completion_and_score_persistence():
+    """TEST 11: Completamento di un quiz e registrazione del punteggio."""
+    with TestClient(api_main.app) as client:
+        mods = client.get("/api/academy/modules").json()
+        assert mods["count"] == 14
+
+        drill = client.get("/api/academy/drill").json()
+        assert drill["id"] == "drill-supply-chain-collaborator"
+
+        qs = client.get("/api/academy/quiz?level=Base").json()["questions"]
+        assert len(qs) == 6
+        # Ensure answers are stripped on GET
+        assert all("correct_index" not in q for q in qs)
+
+        # Known correct answers for Base questions q-b1..q-b6: [1, 1, 1, 0, 0, 1]
+        answers = {"q-b1": 1, "q-b2": 1, "q-b3": 1, "q-b4": 0, "q-b5": 0, "q-b6": 1}
+        sub = client.post("/api/academy/quiz/submit", json={
+            "user_id": "tester-sorint",
+            "level": "Base",
+            "answers": answers,
+        }).json()
+        assert sub["saved"] is True
+        assert sub["score_pct"] == 100.0
+        assert sub["passed"] is True
+
+        hist = client.get("/api/academy/quiz/progress?user_id=tester-sorint").json()["history"]
+        assert len(hist) >= 1
+        assert hist[0]["score_pct"] == 100.0
+
+
+def test_12_cross_tenant_attack_simulation():
+    """TEST 12: Simulazione di un attacco tra ambienti appartenenti a tenant differenti."""
+    with TestClient(api_main.app) as client:
+        # 1. Baseline MSP topology: Tenant Alpha web RCE -> ta-app -> srv-rmm -> Tenant Beta DB
+        client.post("/api/topologies/preset/default")
+        res_open = client.post("/api/simulation/start-chain", json={
+            "chain_id": "chain_client_to_shared",
+            "mode": "run",
+            "reset_first": True,
+        }).json()
+        tb_db_open = next(d for d in res_open["topology"]["devices"] if d["id"] == "tb-db")
+        assert tb_db_open["status"] == "compromised"
+
+        # 2. Protected MSP topology: strict tenant isolation + NGFW deny + Zero Trust + WAF + PAM
+        client.post("/api/topologies/preset/protected")
+        res_prot = client.post("/api/simulation/start-chain", json={
+            "chain_id": "chain_client_to_shared",
+            "mode": "run",
+            "reset_first": True,
+        }).json()
+        tb_db_prot = next(d for d in res_prot["topology"]["devices"] if d["id"] == "tb-db")
+        srv_rmm_prot = next(d for d in res_prot["topology"]["devices"] if d["id"] == "srv-rmm")
+        assert tb_db_prot["status"] == "healthy"
+        assert srv_rmm_prot["status"] == "healthy"
+
+
+def test_13_catalog_completeness_and_all_chains_and_websocket():
+    """Bonus verification: 55 devices, 89 attacks, 8 chains baseline vs hardened, Dashboard KPIs & WebSocket."""
+    assert len(DEVICE_CATALOG) >= 50
+    assert len(ATTACK_CATALOG) == 89
+    assert len(PREBUILT_ATTACK_CHAINS) == 8
+
+    # Verify all 8 prebuilt chains work coherently in baseline vs protected
+    for chain in PREBUILT_ATTACK_CHAINS:
+        eng_base = SimulationEngine(build_sorint_msp_topology(protected_preset=False))
+        eng_base.prepare_attack_chain(chain)
+        st_base = eng_base.run_all()
+        assert st_base["risk_report"]["compromised_devices"] + st_base["risk_report"]["degraded_or_down_devices"] >= 1, f"Chain {chain.id} had zero impact in baseline!"
+
+        eng_prot = SimulationEngine(build_sorint_msp_topology(protected_preset=True))
+        eng_prot.prepare_attack_chain(chain)
+        st_prot = eng_prot.run_all()
+        assert st_prot["risk_report"]["compromised_devices"] == 0, f"Chain {chain.id} bypassed hardened defenses!"
+
+    with TestClient(api_main.app) as client:
+        dash = client.get("/api/dashboard/summary").json()
+        assert dash["available_attacks"] == 89
+        assert dash["total_defenses"] == 16
+        assert dash["network_segments"] == 10
+
+        with client.websocket_connect("/ws/simulation/active") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "simulation_state"
+            assert msg["data"]["topology"]["id"] == "sorint-msp-default"
+
+
+def test_14_soc_tools_custom_chain_and_streaming_controls():
+    """Verify SOC block/disable/scan/soar, custom chain persistence, and play/pause/reset controls."""
+    with TestClient(api_main.app) as client:
+        # Custom chain CRUD
+        custom_chain = {
+            "id": "custom-test-chain",
+            "name": "Custom Test Chain",
+            "description": "Test custom chain",
+            "difficulty": "Intermedio",
+            "steps": [
+                {"step_order": 1, "attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "objective": "SQLi DMZ"},
+                {"step_order": 2, "attack_id": "rce", "source_device_id": "web-dmz", "target_device_id": "srv-app", "objective": "Pivot to App"},
+            ],
+        }
+        assert client.post("/api/catalog/chains", json=custom_chain).status_code == 200
+        chains = client.get("/api/catalog/chains").json()
+        assert any(c["id"] == "custom-test-chain" for c in chains["custom"])
+
+        # Step mode + pause/speed/reset
+        s1 = client.post("/api/simulation/start-chain", json={"chain_id": "custom-test-chain", "mode": "step"}).json()
+        assert s1["tick"] == 1
+        assert client.put("/api/simulation/speed", json={"speed": 2.0}).json()["speed"] == 2.0
+
+        # SOC actions: block, disable account, vuln scan, soar containment
+        blk = client.post("/api/soc/actions/block", json={"firewall_id": "ngfw-01", "src_cidr": "203.0.113.10", "dst_cidr": "10.50.0.10", "port": "443"}).json()
+        assert blk["ok"] is True
+        dis = client.post("/api/soc/actions/disable-account", json={"device_id": "vpn-gw", "username": "vpn_ops"}).json()
+        assert dis["ok"] is True
+        scn = client.post("/api/soc/actions/scan", json={"target_device_id": "web-dmz"}).json()
+        assert scn["count"] >= 1
+        soar = client.post("/api/soc/actions/soar-contain").json()
+        assert soar["ok"] is True
+
+        # Reset & delete custom chain
+        rst = client.post("/api/simulation/reset").json()
+        assert rst["tick"] == 0
+        assert client.delete("/api/catalog/chains/custom-test-chain").status_code == 200

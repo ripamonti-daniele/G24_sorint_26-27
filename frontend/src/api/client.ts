@@ -1,0 +1,264 @@
+import type {
+  AcademyModule,
+  AttackChain,
+  AttackDefinition,
+  ComparisonResult,
+  DashboardSummary,
+  DeviceTemplate,
+  InvestigationDrill,
+  QuizGradeResult,
+  QuizProgressEntry,
+  QuizQuestion,
+  ReachabilityResult,
+  SimulationState,
+  Topology,
+  TopologySummary,
+} from '../types/cyber';
+
+const API_BASE = import.meta.env.VITE_API_URL || '';
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    ...options,
+  });
+  if (!res.ok) {
+    let detail = `Errore HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      detail = data.detail || data.message || detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getDashboard: () => request<DashboardSummary>('/api/dashboard/summary'),
+  getState: () => request<SimulationState>('/api/simulation/state'),
+
+  // Catalogs
+  getDeviceCatalog: () =>
+    request<{ devices: DeviceTemplate[]; count: number }>('/api/catalog/devices'),
+  getAttacks: (params?: { category?: string; difficulty?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.difficulty) qs.set('difficulty', params.difficulty);
+    if (params?.search) qs.set('search', params.search);
+    return request<{ attacks: AttackDefinition[]; count: number; categories: string[] }>(
+      `/api/catalog/attacks${qs.toString() ? `?${qs.toString()}` : ''}`
+    );
+  },
+  getChains: () =>
+    request<{ prebuilt: AttackChain[]; custom: AttackChain[]; all: AttackChain[] }>(
+      '/api/catalog/chains'
+    ),
+  saveChain: (chain: AttackChain) =>
+    request<{ ok: boolean; chain: AttackChain }>('/api/catalog/chains', {
+      method: 'POST',
+      body: JSON.stringify(chain),
+    }),
+  deleteChain: (chainId: string) =>
+    request<{ ok: boolean }>(`/api/catalog/chains/${chainId}`, { method: 'DELETE' }),
+
+  // Topologies & Network Lab
+  getTopologies: () =>
+    request<{ topologies: TopologySummary[]; active_id: string }>('/api/topologies'),
+  saveTopology: (topology: Topology, activate = true) =>
+    request<{ ok: boolean; topology: Topology }>(`/api/topologies?activate=${activate}`, {
+      method: 'POST',
+      body: JSON.stringify(topology),
+    }),
+  updateActiveTopology: (topology: Topology) =>
+    request<{ ok: boolean; topology: Topology }>('/api/topologies/active', {
+      method: 'PUT',
+      body: JSON.stringify(topology),
+    }),
+  loadTopology: (topologyId: string) =>
+    request<{ ok: boolean; topology: Topology; state: SimulationState }>(
+      `/api/topologies/load/${topologyId}`,
+      { method: 'POST' }
+    ),
+  loadPreset: (preset: 'default' | 'protected') =>
+    request<{ ok: boolean; topology: Topology; state: SimulationState }>(
+      `/api/topologies/preset/${preset}`,
+      { method: 'POST' }
+    ),
+  duplicateTopology: (topologyId: string, name?: string) =>
+    request<{ ok: boolean; topology: Topology }>(`/api/topologies/${topologyId}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteTopology: (topologyId: string) =>
+    request<{ ok: boolean }>(`/api/topologies/${topologyId}`, { method: 'DELETE' }),
+  testReachability: (payload: {
+    source_id: string;
+    target_id: string;
+    port?: number | null;
+    protocol?: string;
+    require_same_l2?: boolean;
+  }) =>
+    request<ReachabilityResult>('/api/network/reachability', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Simulation
+  startAttack: (payload: {
+    attack_id: string;
+    source_device_id: string;
+    target_device_id: string;
+    mode: 'run' | 'step' | 'stream';
+    reset_first?: boolean;
+    speed?: number;
+  }) =>
+    request<SimulationState>('/api/simulation/start-attack', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startChain: (payload: {
+    chain_id?: string;
+    custom_chain?: AttackChain;
+    mode: 'run' | 'step' | 'stream';
+    reset_first?: boolean;
+    speed?: number;
+  }) =>
+    request<SimulationState>('/api/simulation/start-chain', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  stepSimulation: () => request<SimulationState>('/api/simulation/step', { method: 'POST' }),
+  playSimulation: () => request<SimulationState>('/api/simulation/play', { method: 'POST' }),
+  pauseSimulation: () => request<SimulationState>('/api/simulation/pause', { method: 'POST' }),
+  resumeSimulation: () => request<SimulationState>('/api/simulation/resume', { method: 'POST' }),
+  stopSimulation: () => request<SimulationState>('/api/simulation/stop', { method: 'POST' }),
+  resetSimulation: () => request<SimulationState>('/api/simulation/reset', { method: 'POST' }),
+  setSpeed: (speed: number) =>
+    request<{ ok: boolean; speed: number }>('/api/simulation/speed', {
+      method: 'PUT',
+      body: JSON.stringify({ speed }),
+    }),
+
+  // Defenses & Comparator
+  updateDefense: (defenseId: string, payload: { enabled?: boolean; level?: number }) =>
+    request<{ ok: boolean }>(`/api/defenses/${defenseId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  applyDefensePreset: (mode: 'unprotected' | 'hardened') =>
+    request<{ ok: boolean }>('/api/defenses/apply-preset', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+  compareConfigs: (payload: {
+    attack_id: string;
+    source_device_id: string;
+    target_device_id: string;
+    config_a_defenses?: string[];
+    config_b_defenses?: string[];
+  }) =>
+    request<ComparisonResult>('/api/simulation/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // SOC
+  openIncident: (payload: { title: string; alert_ids: string[]; severity: string }) =>
+    request<{ ok: boolean }>('/api/soc/incidents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateAlertStatus: (alertId: string, status: string) =>
+    request<{ ok: boolean }>(`/api/soc/alerts/${alertId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
+  updateIncidentStatus: (incidentId: string, status: string, note?: string) =>
+    request<{ ok: boolean }>(`/api/soc/incidents/${incidentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, note }),
+    }),
+  socIsolate: (device_id: string) =>
+    request<{ ok: boolean; message: string }>('/api/soc/actions/isolate', {
+      method: 'POST',
+      body: JSON.stringify({ device_id }),
+    }),
+  socBlock: (payload: {
+    firewall_id?: string;
+    src_cidr: string;
+    dst_cidr?: string;
+    port?: string;
+  }) =>
+    request<{ ok: boolean; message: string }>('/api/soc/actions/block', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  socDisableAccount: (device_id: string, username: string) =>
+    request<{ ok: boolean; message: string }>('/api/soc/actions/disable-account', {
+      method: 'POST',
+      body: JSON.stringify({ device_id, username }),
+    }),
+  socScan: (target_device_id?: string | null) =>
+    request<{ ok: boolean; count: number; message: string; findings: unknown[] }>(
+      '/api/soc/actions/scan',
+      {
+        method: 'POST',
+        body: JSON.stringify({ target_device_id: target_device_id || null }),
+      }
+    ),
+  socSoarContain: () =>
+    request<{ ok: boolean; message: string }>('/api/soc/actions/soar-contain', {
+      method: 'POST',
+    }),
+  socRestore: (device_id: string) =>
+    request<{ ok: boolean; message: string }>('/api/soc/actions/restore', {
+      method: 'POST',
+      body: JSON.stringify({ device_id }),
+    }),
+
+  // Academy
+  getAcademyModules: () =>
+    request<{ modules: AcademyModule[]; count: number }>('/api/academy/modules'),
+  getAcademyDrill: () => request<InvestigationDrill>('/api/academy/drill'),
+  getQuizQuestions: (level?: string) =>
+    request<{ questions: QuizQuestion[]; count: number }>(
+      `/api/academy/quiz${level && level !== 'Tutti' ? `?level=${encodeURIComponent(level)}` : ''}`
+    ),
+  submitQuiz: (payload: { user_id: string; level: string; answers: Record<string, number> }) =>
+    request<QuizGradeResult>('/api/academy/quiz/submit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getQuizProgress: (userId = 'analyst-default') =>
+    request<{ history: QuizProgressEntry[] }>(
+      `/api/academy/quiz/progress?user_id=${encodeURIComponent(userId)}`
+    ),
+};
+
+export function createSimulationSocket(
+  onState: (state: SimulationState) => void,
+  onStatusChange: (connected: boolean) => void
+): WebSocket {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const baseHost = import.meta.env.VITE_WS_URL
+    ? import.meta.env.VITE_WS_URL
+    : `${proto}//${window.location.host}`;
+  const ws = new WebSocket(`${baseHost}/ws/simulation/active`);
+
+  ws.onopen = () => onStatusChange(true);
+  ws.onclose = () => onStatusChange(false);
+  ws.onerror = () => onStatusChange(false);
+  ws.onmessage = (ev) => {
+    try {
+      const parsed = JSON.parse(ev.data);
+      if (parsed.type === 'simulation_state' && parsed.data) {
+        onState(parsed.data as SimulationState);
+      }
+    } catch {
+      // ignore malformed messages
+    }
+  };
+  return ws;
+}

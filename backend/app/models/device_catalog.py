@@ -1,0 +1,74 @@
+"""
+Complete Enterprise Device Library (52 Device Templates)
+Covers Network, Endpoint, Server, Virtualization & Cloud, Storage & Backup, and External.
+"""
+from typing import Any, Dict, List
+
+DEVICE_CATALOG: List[Dict[str, Any]] = [
+    # --- NETWORK DEVICES (15) ---
+    {"type": "router", "label": "Router", "category": "network", "os": "Cisco IOS-XE 17.9", "icon": "router", "default_ports": [{"name": "BGP", "port": 179, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "SNMP", "port": 161, "protocol": "UDP"}], "recovery_hours": 3.0},
+    {"type": "switch_l2", "label": "Switch Layer 2", "category": "network", "os": "Cisco IOS L2", "icon": "network", "default_ports": [{"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "SNMP", "port": 161, "protocol": "UDP"}], "recovery_hours": 2.0},
+    {"type": "switch_l3", "label": "Switch Layer 3", "category": "network", "os": "Arista EOS 4.30", "icon": "git-fork", "default_ports": [{"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "OSPF", "port": 89, "protocol": "ANY"}], "recovery_hours": 3.0},
+    {"type": "firewall", "label": "Firewall", "category": "network", "os": "FortiOS 7.4", "icon": "shield", "default_ports": [{"name": "HTTPS-Mgmt", "port": 443, "protocol": "TCP"}], "recovery_hours": 3.0},
+    {"type": "ngfw", "label": "Next Generation Firewall", "category": "network", "os": "PAN-OS 11.1", "icon": "shield-alert", "default_ports": [{"name": "HTTPS-Mgmt", "port": 443, "protocol": "TCP"}, {"name": "IPSec", "port": 500, "protocol": "UDP"}], "recovery_hours": 4.0},
+    {"type": "load_balancer", "label": "Load Balancer", "category": "network", "os": "F5 BIG-IP / HAProxy", "icon": "scale", "default_ports": [{"name": "HTTP", "port": 80, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 2.5},
+    {"type": "ids", "label": "IDS Sensor", "category": "network", "os": "Suricata 7.0", "icon": "radar", "default_ports": [{"name": "Mgmt", "port": 443, "protocol": "TCP"}], "recovery_hours": 2.0},
+    {"type": "ips", "label": "IPS Inline", "category": "network", "os": "Snort 3 / Palo Alto IPS", "icon": "shield-check", "default_ports": [{"name": "Mgmt", "port": 443, "protocol": "TCP"}], "recovery_hours": 2.5},
+    {"type": "access_point", "label": "Access Point Wi-Fi", "category": "network", "os": "ArubaOS 8.11", "icon": "wifi", "default_ports": [{"name": "CAPWAP", "port": 5246, "protocol": "UDP"}], "recovery_hours": 1.5},
+    {"type": "vpn_gateway", "label": "VPN Gateway", "category": "network", "os": "OpenVPN / WireGuard Appliance", "icon": "key-round", "default_ports": [{"name": "HTTPS-VPN", "port": 443, "protocol": "TCP"}, {"name": "IKEv2", "port": 500, "protocol": "UDP"}], "recovery_hours": 3.0},
+    {"type": "proxy", "label": "Forward Proxy", "category": "network", "os": "Squid Proxy 6.5", "icon": "arrow-left-right", "default_ports": [{"name": "HTTP-Proxy", "port": 3128, "protocol": "TCP"}], "recovery_hours": 2.0},
+    {"type": "reverse_proxy", "label": "Reverse Proxy", "category": "network", "os": "NGINX Enterprise", "icon": "split", "default_ports": [{"name": "HTTP", "port": 80, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 2.0},
+    {"type": "waf", "label": "Web Application Firewall", "category": "network", "os": "ModSecurity / Cloudflare WAF", "icon": "brick-wall", "default_ports": [{"name": "HTTPS", "port": 443, "protocol": "TCP"}, {"name": "HTTP", "port": 80, "protocol": "TCP"}], "recovery_hours": 2.5},
+    {"type": "dns_appliance", "label": "DNS Appliance", "category": "network", "os": "Infoblox NIOS / BIND 9", "icon": "globe", "default_ports": [{"name": "DNS", "port": 53, "protocol": "UDP"}, {"name": "DNS-TCP", "port": 53, "protocol": "TCP"}], "recovery_hours": 2.5},
+    {"type": "dhcp_appliance", "label": "DHCP Appliance", "category": "network", "os": "ISC Kea DHCP", "icon": "network", "default_ports": [{"name": "DHCP", "port": 67, "protocol": "UDP"}], "recovery_hours": 1.5},
+
+    # --- ENDPOINTS (7) ---
+    {"type": "desktop_pc", "label": "Desktop PC", "category": "endpoint", "os": "Windows 11 Enterprise", "icon": "monitor", "default_ports": [{"name": "SMB", "port": 445, "protocol": "TCP"}, {"name": "RDP", "port": 3389, "protocol": "TCP"}], "recovery_hours": 3.0},
+    {"type": "laptop", "label": "Laptop", "category": "endpoint", "os": "Windows 11 Pro / macOS", "icon": "laptop", "default_ports": [{"name": "SMB", "port": 445, "protocol": "TCP"}], "recovery_hours": 2.5},
+    {"type": "workstation", "label": "Admin Workstation (PAW)", "category": "endpoint", "os": "Windows 11 Enterprise PAW", "icon": "terminal", "default_ports": [{"name": "WinRM", "port": 5985, "protocol": "TCP"}, {"name": "RDP", "port": 3389, "protocol": "TCP"}], "recovery_hours": 4.0},
+    {"type": "smartphone", "label": "Smartphone", "category": "endpoint", "os": "iOS 18 / Android 15 MDM", "icon": "smartphone", "default_ports": [], "recovery_hours": 1.0},
+    {"type": "tablet", "label": "Tablet", "category": "endpoint", "os": "iPadOS 18", "icon": "tablet", "default_ports": [], "recovery_hours": 1.0},
+    {"type": "printer", "label": "Stampante di Rete", "category": "endpoint", "os": "Embedded Print Firmware", "icon": "printer", "default_ports": [{"name": "IPP", "port": 631, "protocol": "TCP"}, {"name": "JetDirect", "port": 9100, "protocol": "TCP"}], "recovery_hours": 1.5},
+    {"type": "iot_device", "label": "Dispositivo IoT", "category": "endpoint", "os": "Embedded BusyBox Linux", "icon": "cpu", "default_ports": [{"name": "MQTT", "port": 1883, "protocol": "TCP"}, {"name": "HTTP", "port": 80, "protocol": "TCP"}], "recovery_hours": 2.0},
+
+    # --- SERVERS (15) ---
+    {"type": "windows_server", "label": "Windows Server", "category": "server", "os": "Windows Server 2022", "icon": "server", "default_ports": [{"name": "SMB", "port": 445, "protocol": "TCP"}, {"name": "RDP", "port": 3389, "protocol": "TCP"}, {"name": "WinRM", "port": 5985, "protocol": "TCP"}], "recovery_hours": 6.0},
+    {"type": "linux_server", "label": "Linux Server", "category": "server", "os": "RHEL 9.4 Enterprise", "icon": "server", "default_ports": [{"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 5.0},
+    {"type": "domain_controller", "label": "Domain Controller (AD)", "category": "server", "os": "Windows Server 2022 AD DS", "icon": "crown", "default_ports": [{"name": "Kerberos", "port": 88, "protocol": "TCP"}, {"name": "LDAP", "port": 389, "protocol": "TCP"}, {"name": "LDAPS", "port": 636, "protocol": "TCP"}, {"name": "SMB", "port": 445, "protocol": "TCP"}, {"name": "RPC", "port": 135, "protocol": "TCP"}], "recovery_hours": 10.0},
+    {"type": "web_server", "label": "Web Server", "category": "server", "os": "Ubuntu 24.04 / NGINX", "icon": "globe", "default_ports": [{"name": "HTTP", "port": 80, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}], "recovery_hours": 5.0},
+    {"type": "database_server", "label": "Database Server", "category": "server", "os": "RHEL 9 / PostgreSQL 16", "icon": "database", "default_ports": [{"name": "PostgreSQL", "port": 5432, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}], "recovery_hours": 10.0},
+    {"type": "file_server", "label": "File Server", "category": "server", "os": "Windows Server 2022 SMB", "icon": "folder-open", "default_ports": [{"name": "SMB", "port": 445, "protocol": "TCP"}], "recovery_hours": 7.0},
+    {"type": "app_server", "label": "Application Server", "category": "server", "os": "RHEL 9 / Java / Python", "icon": "boxes", "default_ports": [{"name": "App-HTTP", "port": 8080, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}], "recovery_hours": 6.0},
+    {"type": "mail_server", "label": "Mail Server", "category": "server", "os": "Exchange / Postfix", "icon": "mail", "default_ports": [{"name": "SMTP", "port": 25, "protocol": "TCP"}, {"name": "IMAPS", "port": 993, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 6.0},
+    {"type": "dns_server", "label": "DNS Server", "category": "server", "os": "Linux BIND 9.18", "icon": "globe", "default_ports": [{"name": "DNS", "port": 53, "protocol": "UDP"}, {"name": "DNS-TCP", "port": 53, "protocol": "TCP"}], "recovery_hours": 3.0},
+    {"type": "dhcp_server", "label": "DHCP Server", "category": "server", "os": "Windows/Linux DHCP", "icon": "network", "default_ports": [{"name": "DHCP", "port": 67, "protocol": "UDP"}], "recovery_hours": 2.0},
+    {"type": "proxy_server", "label": "Proxy Server", "category": "server", "os": "Linux Squid Enterprise", "icon": "arrow-left-right", "default_ports": [{"name": "Proxy", "port": 3128, "protocol": "TCP"}], "recovery_hours": 3.0},
+    {"type": "backup_server", "label": "Backup Server", "category": "server", "os": "Veeam / Commvault Linux", "icon": "archive", "default_ports": [{"name": "Backup-API", "port": 9419, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}], "recovery_hours": 8.0},
+    {"type": "siem_server", "label": "SIEM Server", "category": "server", "os": "Splunk / Elastic Security", "icon": "activity", "default_ports": [{"name": "Syslog", "port": 514, "protocol": "UDP"}, {"name": "HTTPS-UI", "port": 8443, "protocol": "TCP"}], "recovery_hours": 6.0},
+    {"type": "edr_server", "label": "EDR Management Server", "category": "server", "os": "Defender / CrowdStrike Console", "icon": "shield-plus", "default_ports": [{"name": "EDR-Agent", "port": 443, "protocol": "TCP"}], "recovery_hours": 5.0},
+    {"type": "rmm_bastion", "label": "MSP RMM / Bastion Server", "category": "server", "os": "RHEL 9 Hardened PAM", "icon": "key", "default_ports": [{"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "HTTPS-RMM", "port": 443, "protocol": "TCP"}, {"name": "RDP", "port": 3389, "protocol": "TCP"}], "recovery_hours": 5.0},
+
+    # --- VIRTUALIZATION & CLOUD (11) ---
+    {"type": "hypervisor", "label": "Hypervisor (ESXi/KVM)", "category": "virtualization_cloud", "os": "VMware ESXi 8.0 / KVM", "icon": "layers", "default_ports": [{"name": "HTTPS-Mgmt", "port": 443, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "IPMI", "port": 623, "protocol": "UDP"}], "recovery_hours": 12.0},
+    {"type": "virtual_machine", "label": "Virtual Machine", "category": "virtualization_cloud", "os": "Ubuntu 24.04 VM", "icon": "box", "default_ports": [{"name": "SSH", "port": 22, "protocol": "TCP"}, {"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 4.0},
+    {"type": "container", "label": "Container", "category": "virtualization_cloud", "os": "Alpine Linux Container", "icon": "package", "default_ports": [{"name": "HTTP", "port": 8080, "protocol": "TCP"}], "recovery_hours": 1.0},
+    {"type": "docker_host", "label": "Docker Host", "category": "virtualization_cloud", "os": "Ubuntu 24.04 / Docker 26", "icon": "container", "default_ports": [{"name": "Docker-API", "port": 2375, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}], "recovery_hours": 5.0},
+    {"type": "kubernetes_cluster", "label": "Kubernetes Cluster", "category": "virtualization_cloud", "os": "K8s 1.30 / OpenShift", "icon": "hexagon", "default_ports": [{"name": "K8s-API", "port": 6443, "protocol": "TCP"}, {"name": "Kubelet", "port": 10250, "protocol": "TCP"}, {"name": "Ingress", "port": 443, "protocol": "TCP"}], "recovery_hours": 8.0},
+    {"type": "container_registry", "label": "Container Registry", "category": "virtualization_cloud", "os": "Harbor Enterprise Registry", "icon": "database-zap", "default_ports": [{"name": "Registry-HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 4.0},
+    {"type": "cloud_vnet", "label": "Cloud Virtual Network", "category": "virtualization_cloud", "os": "Multi-Cloud VPC/VNet", "icon": "cloud", "default_ports": [{"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 3.0},
+    {"type": "cloud_storage", "label": "Cloud Storage Bucket", "category": "virtualization_cloud", "os": "S3 / GCS / Azure Blob", "icon": "hard-drive", "default_ports": [{"name": "HTTPS-S3", "port": 443, "protocol": "TCP"}], "recovery_hours": 3.0},
+    {"type": "cloud_database", "label": "Cloud Managed Database", "category": "virtualization_cloud", "os": "Managed PostgreSQL / Cloud SQL", "icon": "database", "default_ports": [{"name": "PostgreSQL", "port": 5432, "protocol": "TCP"}], "recovery_hours": 6.0},
+    {"type": "api_gateway", "label": "API Gateway", "category": "virtualization_cloud", "os": "Kong / Cloud API Gateway", "icon": "webhook", "default_ports": [{"name": "HTTPS", "port": 443, "protocol": "TCP"}], "recovery_hours": 2.5},
+    {"type": "cicd_server", "label": "CI/CD Pipeline Server", "category": "virtualization_cloud", "os": "GitLab Runner / Jenkins", "icon": "git-branch", "default_ports": [{"name": "HTTPS", "port": 443, "protocol": "TCP"}, {"name": "SSH", "port": 22, "protocol": "TCP"}], "recovery_hours": 5.0},
+
+    # --- STORAGE & BACKUP (6) ---
+    {"type": "nas", "label": "NAS", "category": "storage_backup", "os": "TrueNAS Enterprise", "icon": "hard-drive", "default_ports": [{"name": "SMB", "port": 445, "protocol": "TCP"}, {"name": "NFS", "port": 2049, "protocol": "TCP"}], "recovery_hours": 9.0},
+    {"type": "san", "label": "SAN", "category": "storage_backup", "os": "NetApp ONTAP / FC SAN", "icon": "server-cog", "default_ports": [{"name": "iSCSI", "port": 3260, "protocol": "TCP"}], "recovery_hours": 12.0},
+    {"type": "storage_array", "label": "Storage Array", "category": "storage_backup", "os": "Pure Storage Purity", "icon": "database", "default_ports": [{"name": "HTTPS-Mgmt", "port": 443, "protocol": "TCP"}, {"name": "iSCSI", "port": 3260, "protocol": "TCP"}], "recovery_hours": 10.0},
+    {"type": "backup_repository", "label": "Backup Repository", "category": "storage_backup", "os": "Hardened Linux Repo", "icon": "archive-restore", "default_ports": [{"name": "Backup-Transport", "port": 6162, "protocol": "TCP"}], "recovery_hours": 6.0},
+    {"type": "immutable_backup", "label": "Immutable Backup Vault", "category": "storage_backup", "os": "WORM Object Lock Vault", "icon": "lock", "default_ports": [{"name": "S3-ObjectLock", "port": 443, "protocol": "TCP"}], "recovery_hours": 4.0},
+    {"type": "dr_site", "label": "Disaster Recovery Site", "category": "storage_backup", "os": "Warm Standby DR Cluster", "icon": "refresh-cw", "default_ports": [{"name": "Replication", "port": 443, "protocol": "TCP"}], "recovery_hours": 3.0},
+
+    # --- EXTERNAL (1) ---
+    {"type": "internet", "label": "Internet / WAN", "category": "external", "os": "External BGP Autonomous System", "icon": "globe-2", "default_ports": [], "recovery_hours": 0.0},
+]

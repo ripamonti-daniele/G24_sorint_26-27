@@ -1,0 +1,58 @@
+# Enterprise Cyber Range — SORINT.lab MSP Simulation Platform
+
+Piattaforma interattiva full-stack per la simulazione deterministica di infrastrutture IT aziendali, attacchi informatici multi-stadio, monitoraggio SOC, difesa attiva, analisi dei rischi e formazione tecnica.
+
+> **Nota di sicurezza e trasparenza**: Tutti gli attacchi e le vulnerabilità sono modellati tramite una macchina a stati logica e controllata (`SimulationEngine`). La piattaforma non esegue malware reale, exploit binari o traffico offensivo verso reti esterne. La topologia iniziale preconfigurata rappresenta un modello dimostrativo di laboratorio ispirato alle tecnologie di un Managed IT Services Provider (zero dati riservati).
+
+---
+
+## Architettura Principale
+
+- **Backend**: Python 3.12, FastAPI, WebSocket (`/ws/simulation/active`), NetworkX, Pydantic v2, SQLAlchemy 2.0 (PostgreSQL con fallback automatico su SQLite locale).
+- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS v4, React Flow (`@xyflow/react`), Apache ECharts, Lucide Icons, Zustand.
+- **Motori Indipendenti (`backend/app/engines/`)**:
+  - `network_engine.py`: Valutazione deterministica L2/L3 (IPv4/CIDR, VLAN access/trunk/isolate, default gateway, tabelle di routing, regole Firewall/NGFW, segmentazione multi-tenant, Zero Trust).
+  - `attack_catalog.py`: **89 attacchi** in 6 categorie (Malware, Network, Active Directory & Identity, Server & Web, Cloud & Container, Virtualization & Infrastructure) + **8 Attack Chain** preconfigurate (inclusa la compromissione MSP & pivot cross-tenant).
+  - `defense_engine.py`: **16 controlli di sicurezza** configurabili su 3 livelli di maturità con calcolo MTTD/MTTR e comparazione `Config A` vs `Config B`.
+  - `simulation_engine.py`: Macchina a stati con esecuzione `Run`, `Stream Live`, `Step-by-Step`, `Pause/Resume/Stop/Reset`, velocità variabile e rollback immediato.
+  - `soc_engine.py`: Generazione automatica alert SIEM/EDR/IDS/IPS/WAF/NDR/VulnScanner/SOAR e azioni reali di contenimento (isolamento host, blocco NGFW Priority 1, disabilitazione account, ripristino da backup WORM).
+  - `risk_engine.py`: Calcolo impatto deterministico sul grafo delle dipendenze (DAG) + simulazione Monte Carlo a 1.000 iterazioni.
+  - `academy_engine.py`: **14 moduli tecnici**, Investigation Drill *"Il Collaboratore Paziente"* e Quiz interattivo su 3 livelli (Base, Intermedio, Avanzato) con persistenza punteggi.
+
+---
+
+## Avvio Rapido Locale (Sviluppo)
+
+### 1. Backend (FastAPI + SQLite di fallback automatico)
+```powershell
+cd backend
+pip install -r requirements.txt
+$env:PYTHONPATH = (Get-Location).Path
+uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --reload
+```
+API Swagger disponibile su: `http://localhost:8000/docs`
+
+### 2. Frontend (React + Vite)
+In un secondo terminale:
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Applicazione web disponibile su: `http://localhost:5173`
+
+### 3. Avvio Full-Stack con Docker Compose (PostgreSQL + Redis + FastAPI + Nginx)
+```bash
+docker compose up --build
+```
+- Frontend: `http://localhost:5173`
+- Backend API: `http://localhost:8000/docs`
+
+---
+
+## Esecuzione Test Automatici (TEST 1 – TEST 14)
+
+```powershell
+python -m pytest backend/tests/test_cyber_range_e2e.py -v
+```
+Copre tutti i 12 casi obbligatori della specifica (creazione rete, VLAN/subnet, raggiungibilità L2/L3, DDoS, Ransomware + propagazione, Network Segmentation, rilevamento SOC, isolamento SOC, confronto A/B, persistenza topologia, quiz Academy e attacco multi-tenant) più CRUD custom chain e WebSocket.
