@@ -448,3 +448,54 @@ def test_14_soc_tools_custom_chain_and_streaming_controls():
         rst = client.post("/api/simulation/reset").json()
         assert rst["tick"] == 0
         assert client.delete("/api/catalog/chains/custom-test-chain").status_code == 200
+
+
+def test_15_auth_registration_login_and_cloud_sync():
+    """Verify user registration, login, per-user isolation, and workspace cloud sync."""
+    with TestClient(api_main.app) as client:
+        reg_a = client.post("/api/auth/register", json={
+            "username": "alice_soc",
+            "email": "alice@sorintlab.example",
+            "password": "password123",
+            "full_name": "Alice SOC",
+            "role": "SOC Analyst",
+        })
+        assert reg_a.status_code == 200
+        tok_a = reg_a.json()["token"]
+        hdr_a = {"Authorization": f"Bearer {tok_a}"}
+
+        # Save user A custom topology & sync workspace
+        topo_a = _make_custom_lab_topology()
+        topo_a.id = "alice-private-topo"
+        topo_a.name = "Alice Private Lab"
+        assert client.post("/api/topologies?activate=true", json=topo_a.model_dump(), headers=hdr_a).status_code == 200
+        assert client.put("/api/sync/state", json={"active_tab": "network-lab", "topology": topo_a.model_dump()}, headers=hdr_a).status_code == 200
+
+        # Submit quiz as Alice
+        assert client.post("/api/academy/quiz/submit", json={
+            "level": "Base",
+            "answers": {"q-b1": 1, "q-b2": 1},
+        }, headers=hdr_a).status_code == 200
+
+        # Register user B -> should not see Alice's private topology or quiz history
+        reg_b = client.post("/api/auth/register", json={
+            "username": "bob_net",
+            "email": "bob@sorintlab.example",
+            "password": "password123",
+        })
+        assert reg_b.status_code == 200
+        hdr_b = {"Authorization": f"Bearer {reg_b.json()['token']}"}
+        b_topos = {t["id"] for t in client.get("/api/topologies", headers=hdr_b).json()["topologies"]}
+        assert "alice-private-topo" not in b_topos
+        assert len(client.get("/api/academy/quiz/progress", headers=hdr_b).json()["history"]) == 0
+
+        # Login again as Alice -> restore workspace & verify synced items
+        login_a = client.post("/api/auth/login", json={"identifier": "alice@sorintlab.example", "password": "password123"})
+        assert login_a.status_code == 200
+        hdr_a2 = {"Authorization": f"Bearer {login_a.json()['token']}"}
+        sync_info = client.get("/api/sync/state", headers=hdr_a2).json()
+        assert sync_info["active_tab"] == "network-lab"
+        assert sync_info["counts"]["quiz_attempts"] == 1
+        restored = client.post("/api/sync/restore", headers=hdr_a2).json()
+        assert restored["restored"] is True
+        assert restored["state"]["topology"]["id"] == "alice-private-topo"

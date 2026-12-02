@@ -530,3 +530,34 @@ export type ActiveTab =
   | 'soc'
   | 'academy'
   | 'risk';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  email: string;
+  full_name: string;
+  role: string;
+  created_at?: string;
+}
+
+export interface AuthResponse {
+  ok: boolean;
+  token: string;
+  user: AuthUser;
+  has_synced_workspace?: boolean;
+  last_synced_at?: string | null;
+}
+
+export interface SyncStatusResponse {
+  user: AuthUser;
+  has_workspace: boolean;
+  active_tab: ActiveTab;
+  active_topology_id: string;
+  last_synced_at: string | null;
+  counts: {
+    topologies: number;
+    custom_chains: number;
+    simulation_runs: number;
+    quiz_attempts: number;
+  };
+}

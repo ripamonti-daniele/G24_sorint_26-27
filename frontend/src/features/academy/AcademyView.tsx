@@ -21,7 +21,8 @@ import type {
 } from '../../types/cyber';
 
 export const AcademyView: React.FC = () => {
-  const { setActiveTab, setPreselectedAttackId, setError } = useCyberStore();
+  const { setActiveTab, setPreselectedAttackId, setError, user } = useCyberStore();
+  const activeUserId = user?.id || 'analyst-default';
   const [subTab, setSubTab] = useState<'modules' | 'drill' | 'quiz'>('modules');
 
   // Modules state
@@ -46,7 +47,7 @@ export const AcademyView: React.FC = () => {
   const [progressHistory, setProgressHistory] = useState<QuizProgressEntry[]>([]);
 
   useEffect(() => {
-    Promise.all([api.getAcademyModules(), api.getAcademyDrill(), api.getQuizProgress()])
+    Promise.all([api.getAcademyModules(), api.getAcademyDrill(), api.getQuizProgress(activeUserId)])
       .then(([mRes, dRes, pRes]) => {
         setModules(mRes.modules);
         if (mRes.modules[0]) setSelectedModId(mRes.modules[0].id);
@@ -54,7 +55,7 @@ export const AcademyView: React.FC = () => {
         setProgressHistory(pRes.history);
       })
       .catch((e) => setError(e instanceof Error ? e.message : 'Errore caricamento Academy'));
-  }, [setError]);
+  }, [setError, activeUserId]);
 
   useEffect(() => {
     api
@@ -100,12 +101,12 @@ export const AcademyView: React.FC = () => {
   const handleSubmitQuiz = async () => {
     try {
       const res = await api.submitQuiz({
-        user_id: 'analyst-default',
+        user_id: activeUserId,
         level: quizLevel,
         answers,
       });
       setGradeResult(res);
-      const pRes = await api.getQuizProgress('analyst-default');
+      const pRes = await api.getQuizProgress(activeUserId);
       setProgressHistory(pRes.history);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Errore invio quiz');

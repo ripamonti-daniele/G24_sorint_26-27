@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -137,6 +137,50 @@ class DuplicateTopologyRequest(BaseModel):
     name: Optional[str] = None
 
 
+class RegisterRequest(BaseModel):
+    username: str
+    email: str
+    password: str
+    full_name: str = ""
+    role: str = "SOC Analyst"
+
+
+class LoginRequest(BaseModel):
+    identifier: str
+    password: str
+
+
+class SyncStateRequest(BaseModel):
+    active_tab: str = "dashboard"
+    topology: Optional[Topology] = None
+
+
+def _extract_token(authorization: Optional[str]) -> Optional[str]:
+    if not authorization:
+        return None
+    parts = authorization.split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return authorization.strip() or None
+
+
+def get_optional_user(authorization: Optional[str] = Header(default=None)) -> Optional[Dict[str, Any]]:
+    tok = _extract_token(authorization)
+    if not tok:
+        return None
+    return get_runtime().repo.get_user_by_token(tok)
+
+
+def require_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    tok = _extract_token(authorization)
+    if not tok:
+        raise HTTPException(status_code=401, detail="Autenticazione richiesta")
+    user = get_runtime().repo.get_user_by_token(tok)
+    if not user:
+        raise HTTPException(status_code=401, detail="Sessione non valida o scaduta")
+    return user
+
+
 # --- Connection Manager & Runtime State ---
 class ConnectionManager:
     def __init__(self):
@@ -168,6 +212,7 @@ class AppRuntime:
         self.ws_manager = ConnectionManager()
         self.engine = SimulationEngine(build_sorint_msp_topology(protected_preset=False))
         self.stream_task: Optional[asyncio.Task] = None
+        self.current_owner_id: Optional[str] = None
         self._seed_presets()
 
     def _seed_presets(self) -> None:
@@ -177,15 +222,17 @@ class AppRuntime:
         if "sorint-msp-protected" not in existing:
             self.repo.save_topology(build_sorint_msp_topology(protected_preset=True))
 
-    def persist_if_completed(self, scenario_name: str) -> None:
+    def persist_if_completed(self, scenario_name: str, owner_id: Optional[str] = None) -> None:
         if self.engine.status == "completed":
             state = self.engine.get_state()
+            eff_owner = owner_id or self.current_owner_id
             self.repo.save_simulation_run(
                 sim_id=state["simulation_id"],
                 topology_id=self.engine.topology.id,
                 scenario_name=scenario_name,
                 risk_report=state["risk_report"],
                 full_state=state,
+                owner_id=eff_owner,
             )
 
     async def broadcast_state(self) -> None:
@@ -249,6 +296,107 @@ app.add_middleware(
 
 
 # =============================================================================
+# AUTHENTICATION & CLOUD SYNC
+# =============================================================================
+@app.post("/api/auth/register")
+def register_user(req: RegisterRequest) -> Dict[str, Any]:
+    rt = get_runtime()
+    try:
+        user = rt.repo.create_user(
+            username=req.username,
+            email=req.email,
+            password=req.password,
+            full_name=req.full_name,
+            role=req.role,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    token = rt.repo.create_session(user["id"])
+    rt.repo.save_user_workspace(user["id"], "dashboard", rt.engine.topology)
+    return {"ok": True, "token": token, "user": user}
+
+
+@app.post("/api/auth/login")
+def login_user(req: LoginRequest) -> Dict[str, Any]:
+    rt = get_runtime()
+    user = rt.repo.authenticate_user(req.identifier, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Credenziali non valide")
+    token = rt.repo.create_session(user["id"])
+    ws = rt.repo.load_user_workspace(user["id"])
+    return {
+        "ok": True,
+        "token": token,
+        "user": user,
+        "has_synced_workspace": ws is not None,
+        "last_synced_at": ws["updated_at"] if ws else None,
+    }
+
+
+@app.post("/api/auth/logout")
+def logout_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    tok = _extract_token(authorization)
+    if tok:
+        get_runtime().repo.delete_session(tok)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def get_me(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+    return {"user": user}
+
+
+@app.get("/api/sync/state")
+def get_sync_state(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+    rt = get_runtime()
+    ws = rt.repo.load_user_workspace(user["id"])
+    return {
+        "user": user,
+        "has_workspace": ws is not None,
+        "active_tab": ws["active_tab"] if ws else "dashboard",
+        "active_topology_id": ws["active_topology_id"] if ws else rt.engine.topology.id,
+        "last_synced_at": ws["updated_at"] if ws else None,
+        "counts": {
+            "topologies": len(rt.repo.list_topologies(owner_id=user["id"])),
+            "custom_chains": len(rt.repo.list_custom_chains(owner_id=user["id"])),
+            "simulation_runs": len(rt.repo.list_simulation_runs(limit=100, owner_id=user["id"])),
+            "quiz_attempts": len(rt.repo.get_quiz_progress(user_id=user["id"])),
+        },
+    }
+
+
+@app.put("/api/sync/state")
+def put_sync_state(req: SyncStateRequest, user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+    rt = get_runtime()
+    topo = req.topology or rt.engine.topology
+    saved = rt.repo.save_user_workspace(user["id"], req.active_tab, topo)
+    return saved
+
+
+@app.post("/api/sync/restore")
+async def restore_sync_state(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+    rt = get_runtime()
+    ws = rt.repo.load_user_workspace(user["id"])
+    if not ws:
+        return {
+            "restored": False,
+            "active_tab": "dashboard",
+            "state": rt.engine.get_state(),
+            "last_synced_at": None,
+        }
+    await rt.cancel_stream()
+    rt.current_owner_id = user["id"]
+    rt.engine.load_topology(ws["topology"])
+    await rt.broadcast_state()
+    return {
+        "restored": True,
+        "active_tab": ws["active_tab"],
+        "last_synced_at": ws["updated_at"],
+        "state": rt.engine.get_state(),
+    }
+
+
+# =============================================================================
 # HEALTH & DASHBOARD
 # =============================================================================
 @app.get("/api/health")
@@ -265,8 +413,9 @@ def health() -> Dict[str, Any]:
 
 
 @app.get("/api/dashboard/summary")
-def dashboard_summary() -> Dict[str, Any]:
+def dashboard_summary(user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
+    owner_id = user["id"] if user else None
     state = rt.engine.get_state()
     topo = rt.engine.topology
     def_engine = DefenseEngine(topo)
@@ -311,13 +460,13 @@ def dashboard_summary() -> Dict[str, Any]:
         "mttr_factor": mttr_factor,
         "simulated_vulnerabilities": sim_vulns,
         "available_attacks": len(ATTACK_CATALOG),
-        "available_chains": len(PREBUILT_ATTACK_CHAINS) + len(rt.repo.list_custom_chains()),
+        "available_chains": len(PREBUILT_ATTACK_CHAINS) + len(rt.repo.list_custom_chains(owner_id=owner_id)),
         "compromised_devices": compromised_count,
         "isolated_devices": isolated_count,
         "open_alerts_count": len(open_alerts),
         "open_incidents_count": len(open_incidents),
         "recent_alerts": [a.model_dump() for a in rt.engine.soc_engine.alerts[:6]],
-        "recent_simulations": rt.repo.list_simulation_runs(limit=10),
+        "recent_simulations": rt.repo.list_simulation_runs(limit=10, owner_id=owner_id),
         "risk_report": state["risk_report"],
         "simulation_status": state["status"],
         "simulation_tick": state["tick"],
@@ -357,9 +506,10 @@ def list_attacks(
 
 
 @app.get("/api/catalog/chains")
-def list_chains() -> Dict[str, Any]:
+def list_chains(user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
-    custom = rt.repo.list_custom_chains()
+    owner_id = user["id"] if user else None
+    custom = rt.repo.list_custom_chains(owner_id=owner_id)
     return {
         "prebuilt": [c.model_dump() for c in PREBUILT_ATTACK_CHAINS],
         "custom": [c.model_dump() for c in custom],
@@ -368,21 +518,21 @@ def list_chains() -> Dict[str, Any]:
 
 
 @app.post("/api/catalog/chains")
-def save_custom_chain(chain: AttackChain) -> Dict[str, Any]:
+def save_custom_chain(chain: AttackChain, user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
     for step in chain.steps:
         if step.attack_id not in ATTACK_BY_ID:
             raise HTTPException(status_code=400, detail=f"Attacco sconosciuto nello step {step.step_order}: {step.attack_id}")
     if not chain.id:
         chain.id = f"custom-chain-{uuid.uuid4().hex[:6]}"
-    saved = rt.repo.save_custom_chain(chain)
+    saved = rt.repo.save_custom_chain(chain, owner_id=user["id"] if user else None)
     return {"ok": True, "chain": saved.model_dump()}
 
 
 @app.delete("/api/catalog/chains/{chain_id}")
-def delete_custom_chain(chain_id: str) -> Dict[str, Any]:
+def delete_custom_chain(chain_id: str, user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
-    deleted = rt.repo.delete_custom_chain(chain_id)
+    deleted = rt.repo.delete_custom_chain(chain_id, owner_id=user["id"] if user else None)
     if not deleted:
         raise HTTPException(status_code=404, detail="Attack chain personalizzata non trovata")
     return {"ok": True}
@@ -392,9 +542,10 @@ def delete_custom_chain(chain_id: str) -> Dict[str, Any]:
 # TOPOLOGIES & NETWORK LAB
 # =============================================================================
 @app.get("/api/topologies")
-def list_topologies() -> Dict[str, Any]:
+def list_topologies(user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
-    return {"topologies": rt.repo.list_topologies(), "active_id": rt.engine.topology.id}
+    owner_id = user["id"] if user else None
+    return {"topologies": rt.repo.list_topologies(owner_id=owner_id), "active_id": rt.engine.topology.id}
 
 
 @app.get("/api/topologies/active")
@@ -404,28 +555,42 @@ def get_active_topology() -> Dict[str, Any]:
 
 
 @app.post("/api/topologies")
-async def save_topology(topology: Topology, activate: bool = Query(default=True)) -> Dict[str, Any]:
+async def save_topology(
+    topology: Topology,
+    activate: bool = Query(default=True),
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
     rt = get_runtime()
+    owner_id = user["id"] if user else None
     if not topology.id:
         topology.id = f"topo-{uuid.uuid4().hex[:8]}"
     if not topology.defenses:
         topology.defenses = default_defenses(protected_preset=False)
-    saved = rt.repo.save_topology(topology)
+    saved = rt.repo.save_topology(topology, owner_id=owner_id)
+    if owner_id:
+        rt.repo.save_user_workspace(owner_id, "network-lab", saved)
     if activate:
         await rt.cancel_stream()
+        rt.current_owner_id = owner_id
         rt.engine.load_topology(saved)
         await rt.broadcast_state()
     return {"ok": True, "topology": saved.model_dump()}
 
 
 @app.put("/api/topologies/active")
-async def update_active_topology(topology: Topology) -> Dict[str, Any]:
+async def update_active_topology(
+    topology: Topology,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
     """Live update from Network Lab editor without necessarily resetting simulation ID."""
     rt = get_runtime()
     await rt.cancel_stream()
     if not topology.defenses:
         topology.defenses = copy.deepcopy(rt.engine.topology.defenses)
     rt.engine.load_topology(topology)
+    if user:
+        rt.current_owner_id = user["id"]
+        rt.repo.save_user_workspace(user["id"], "network-lab", rt.engine.topology)
     await rt.broadcast_state()
     return {"ok": True, "topology": rt.engine.topology.model_dump()}
 
@@ -455,7 +620,11 @@ async def load_preset(preset_name: str) -> Dict[str, Any]:
 
 
 @app.post("/api/topologies/{topology_id}/duplicate")
-def duplicate_topology(topology_id: str, body: Optional[DuplicateTopologyRequest] = None) -> Dict[str, Any]:
+def duplicate_topology(
+    topology_id: str,
+    body: Optional[DuplicateTopologyRequest] = None,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
     rt = get_runtime()
     if topology_id == rt.engine.topology.id:
         src = copy.deepcopy(rt.engine.topology)
@@ -467,16 +636,16 @@ def duplicate_topology(topology_id: str, body: Optional[DuplicateTopologyRequest
     clone.id = f"topo-{uuid.uuid4().hex[:8]}"
     clone.is_preset = False
     clone.name = (body.name if body and body.name else f"Copia di {src.name}")
-    saved = rt.repo.save_topology(clone)
+    saved = rt.repo.save_topology(clone, owner_id=user["id"] if user else None)
     return {"ok": True, "topology": saved.model_dump()}
 
 
 @app.delete("/api/topologies/{topology_id}")
-def delete_topology(topology_id: str) -> Dict[str, Any]:
+def delete_topology(topology_id: str, user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
     if topology_id in ("sorint-msp-default", "sorint-msp-protected"):
         raise HTTPException(status_code=400, detail="I preset di riferimento SORINT non possono essere eliminati")
-    deleted = rt.repo.delete_topology(topology_id)
+    deleted = rt.repo.delete_topology(topology_id, owner_id=user["id"] if user else None)
     if not deleted:
         raise HTTPException(status_code=404, detail="Topologia non trovata")
     return {"ok": True}
@@ -593,13 +762,21 @@ def get_simulation_state() -> Dict[str, Any]:
 
 
 @app.get("/api/simulation/runs")
-def get_simulation_runs(limit: int = 20) -> Dict[str, Any]:
-    return {"runs": get_runtime().repo.list_simulation_runs(limit=limit)}
+def get_simulation_runs(
+    limit: int = 20,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
+    return {"runs": get_runtime().repo.list_simulation_runs(limit=limit, owner_id=user["id"] if user else None)}
 
 
 @app.post("/api/simulation/start-attack")
-async def start_attack(req: StartAttackRequest) -> Dict[str, Any]:
+async def start_attack(
+    req: StartAttackRequest,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
     rt = get_runtime()
+    owner_id = user["id"] if user else None
+    rt.current_owner_id = owner_id
     await rt.cancel_stream()
     rt.engine.speed = req.speed
     prep = rt.engine.prepare_single_attack(
@@ -611,13 +788,13 @@ async def start_attack(req: StartAttackRequest) -> Dict[str, Any]:
     attack_name = ATTACK_BY_ID[req.attack_id].name
     if req.mode == "run":
         state = rt.engine.run_all()
-        rt.persist_if_completed(attack_name)
+        rt.persist_if_completed(attack_name, owner_id=owner_id)
         await rt.broadcast_state()
         return state
     elif req.mode == "step":
         rt.engine.status = "paused"
         state = rt.engine.step()
-        rt.persist_if_completed(attack_name)
+        rt.persist_if_completed(attack_name, owner_id=owner_id)
         await rt.broadcast_state()
         return state
     else:
@@ -628,14 +805,19 @@ async def start_attack(req: StartAttackRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/simulation/start-chain")
-async def start_chain(req: StartChainRequest) -> Dict[str, Any]:
+async def start_chain(
+    req: StartChainRequest,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
     rt = get_runtime()
+    owner_id = user["id"] if user else None
+    rt.current_owner_id = owner_id
     await rt.cancel_stream()
     rt.engine.speed = req.speed
 
     chain: Optional[AttackChain] = req.custom_chain
     if not chain and req.chain_id:
-        all_chains = PREBUILT_ATTACK_CHAINS + rt.repo.list_custom_chains()
+        all_chains = PREBUILT_ATTACK_CHAINS + rt.repo.list_custom_chains(owner_id=owner_id)
         chain = next((c for c in all_chains if c.id == req.chain_id), None)
     if not chain:
         raise HTTPException(status_code=404, detail="Attack Chain non trovata o non fornita")
@@ -646,13 +828,13 @@ async def start_chain(req: StartChainRequest) -> Dict[str, Any]:
 
     if req.mode == "run":
         state = rt.engine.run_all()
-        rt.persist_if_completed(chain.name)
+        rt.persist_if_completed(chain.name, owner_id=owner_id)
         await rt.broadcast_state()
         return state
     elif req.mode == "step":
         rt.engine.status = "paused"
         state = rt.engine.step()
-        rt.persist_if_completed(chain.name)
+        rt.persist_if_completed(chain.name, owner_id=owner_id)
         await rt.broadcast_state()
         return state
     else:
@@ -663,7 +845,7 @@ async def start_chain(req: StartChainRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/simulation/step")
-async def step_simulation() -> Dict[str, Any]:
+async def step_simulation(user: Optional[Dict[str, Any]] = Depends(get_optional_user)) -> Dict[str, Any]:
     rt = get_runtime()
     if rt.engine.pending_steps and rt.engine.status in ("idle", "paused", "running"):
         rt.engine.status = "paused"
@@ -673,7 +855,7 @@ async def step_simulation() -> Dict[str, Any]:
         if rt.engine.current_attack_id in ATTACK_BY_ID
         else (rt.engine.current_chain_id or "Simulazione Step-by-Step")
     )
-    rt.persist_if_completed(scenario_name)
+    rt.persist_if_completed(scenario_name, owner_id=user["id"] if user else None)
     await rt.broadcast_state()
     return state
 
@@ -872,16 +1054,24 @@ def academy_quiz(level: Optional[str] = None, module_id: Optional[str] = None) -
 
 
 @app.post("/api/academy/quiz/submit")
-def submit_quiz(req: QuizSubmitRequest) -> Dict[str, Any]:
+def submit_quiz(
+    req: QuizSubmitRequest,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
     rt = get_runtime()
     graded = rt.academy.grade_quiz(req.answers, level=req.level)
-    saved = rt.repo.save_quiz_result(req.user_id, graded)
+    eff_uid = user["id"] if user else req.user_id
+    saved = rt.repo.save_quiz_result(eff_uid, graded)
     return saved
 
 
 @app.get("/api/academy/quiz/progress")
-def quiz_progress(user_id: str = "analyst-default") -> Dict[str, Any]:
-    return {"history": get_runtime().repo.get_quiz_progress(user_id=user_id)}
+def quiz_progress(
+    user_id: str = "analyst-default",
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
+    eff_uid = user["id"] if user else user_id
+    return {"history": get_runtime().repo.get_quiz_progress(user_id=eff_uid)}
 
 
 # =============================================================================

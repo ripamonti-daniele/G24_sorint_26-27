@@ -2,6 +2,8 @@ import type {
   AcademyModule,
   AttackChain,
   AttackDefinition,
+  AuthResponse,
+  AuthUser,
   ComparisonResult,
   DashboardSummary,
   DeviceTemplate,
@@ -11,15 +13,40 @@ import type {
   QuizQuestion,
   ReachabilityResult,
   SimulationState,
+  SyncStatusResponse,
   Topology,
   TopologySummary,
 } from '../types/cyber';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
+const TOKEN_STORAGE_KEY = 'ecr_auth_token';
+
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage restrictions
+  }
+}
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeader,
+      ...(options?.headers || {}),
+    },
     ...options,
   });
   if (!res.ok) {
@@ -36,6 +63,42 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // Auth & Cloud Sync
+  authRegister: (payload: {
+    username: string;
+    email: string;
+    password: string;
+    full_name?: string;
+    role?: string;
+  }) =>
+    request<AuthResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  authLogin: (payload: { identifier: string; password: string }) =>
+    request<AuthResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  authLogout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  authMe: () => request<{ user: AuthUser }>('/api/auth/me'),
+  getSyncState: () => request<SyncStatusResponse>('/api/sync/state'),
+  putSyncState: (payload: { active_tab: string; topology?: Topology }) =>
+    request<{ ok: boolean; updated_at: string; active_tab: string; active_topology_id: string }>(
+      '/api/sync/state',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  restoreSyncState: () =>
+    request<{
+      restored: boolean;
+      active_tab: string;
+      last_synced_at: string | null;
+      state: SimulationState;
+    }>('/api/sync/restore', { method: 'POST' }),
+
   getDashboard: () => request<DashboardSummary>('/api/dashboard/summary'),
   getState: () => request<SimulationState>('/api/simulation/state'),
 

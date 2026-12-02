@@ -3,15 +3,20 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  Cloud,
   Crosshair,
   LayoutDashboard,
+  LogIn,
+  LogOut,
   Network,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Shield,
   ShieldAlert,
   StepForward,
+  User,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -41,6 +46,12 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
     setError,
     loadPreset,
     applySimState,
+    user,
+    syncing,
+    lastSyncedAt,
+    syncNow,
+    logoutUser,
+    openAuthScreen,
   } = useCyberStore();
 
   const openAlerts = dashboard?.open_alerts_count ?? 0;
@@ -160,6 +171,57 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
                 {compromised} nodi
               </div>
             </div>
+          </div>
+
+          {/* Account & Cloud Sync Footer */}
+          <div className="pt-2 border-t border-slate-800/80 space-y-2">
+            {user ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center shrink-0">
+                      <User className="w-3.5 h-3.5 text-cyan-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-white truncate">{user.full_name}</div>
+                      <div className="text-[9px] text-slate-400 truncate">{user.role}</div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={logoutUser}
+                    title="Disconnetti"
+                    className="p-1.5 rounded bg-slate-900 hover:bg-red-500/20 border border-slate-800 hover:border-red-500/40 text-slate-400 hover:text-red-300"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <button
+                  onClick={() => syncNow(false)}
+                  disabled={syncing}
+                  className="w-full py-1.5 px-2 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-[10px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5"
+                >
+                  {syncing ? (
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Cloud className="w-3 h-3" />
+                  )}
+                  <span>
+                    {syncing
+                      ? 'Sincronizzazione...'
+                      : lastSyncedAt
+                      ? 'Cloud Sync Attivo'
+                      : 'Sincronizza Ora'}
+                  </span>
+                </button>
+              </>
+            ) : (
+              <button
+                onClick={openAuthScreen}
+                className="w-full py-2 px-2.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5"
+              >
+                <LogIn className="w-3.5 h-3.5" /> Accedi / Crea Account
+              </button>
+            )}
           </div>
         </div>
       </aside>

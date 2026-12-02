@@ -1,9 +1,15 @@
 import { create } from 'zustand';
-import { api, createSimulationSocket } from '../api/client';
+import {
+  api,
+  createSimulationSocket,
+  getStoredToken,
+  setStoredToken,
+} from '../api/client';
 import type {
   ActiveTab,
   AttackChain,
   AttackDefinition,
+  AuthUser,
   DashboardSummary,
   DeviceTemplate,
   SimulationState,
@@ -14,6 +20,25 @@ import type {
 interface CyberStore {
   activeTab: ActiveTab;
   setActiveTab: (tab: ActiveTab) => void;
+
+  // Auth & Cloud Sync
+  authChecked: boolean;
+  user: AuthUser | null;
+  guestMode: boolean;
+  syncing: boolean;
+  lastSyncedAt: string | null;
+  loginUser: (identifier: string, password: string) => Promise<void>;
+  registerUser: (payload: {
+    username: string;
+    email: string;
+    password: string;
+    full_name?: string;
+    role?: string;
+  }) => Promise<void>;
+  logoutUser: () => Promise<void>;
+  enterGuestMode: () => void;
+  openAuthScreen: () => void;
+  syncNow: (silent?: boolean) => Promise<void>;
 
   wsConnected: boolean;
   loading: boolean;
@@ -48,7 +73,21 @@ let reconnectTimer: number | null = null;
 
 export const useCyberStore = create<CyberStore>((set, get) => ({
   activeTab: 'dashboard',
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  setActiveTab: (tab) => {
+    set({ activeTab: tab });
+    if (get().user) {
+      api
+        .putSyncState({ active_tab: tab })
+        .then((res) => set({ lastSyncedAt: res.updated_at }))
+        .catch(() => {});
+    }
+  },
+
+  authChecked: false,
+  user: null,
+  guestMode: false,
+  syncing: false,
+  lastSyncedAt: null,
 
   wsConnected: false,
   loading: false,
@@ -69,13 +108,138 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   applySimState: (state) => {
     set({ simState: state });
-    // Keep dashboard KPIs synchronized with live simulation state
     api.getDashboard().then((dash) => set({ dashboard: dash })).catch(() => {});
+  },
+
+  loginUser: async (identifier, password) => {
+    set({ loading: true, error: null });
+    try {
+      const res = await api.authLogin({ identifier, password });
+      setStoredToken(res.token);
+      set({ user: res.user, guestMode: false, lastSyncedAt: res.last_synced_at || null });
+
+      const restored = await api.restoreSyncState();
+      if (restored.restored && restored.state) {
+        set({
+          simState: restored.state,
+          activeTab: (restored.active_tab as ActiveTab) || 'dashboard',
+          lastSyncedAt: restored.last_synced_at,
+        });
+      }
+      await Promise.all([
+        get().refreshDashboard(),
+        get().refreshChains(),
+        get().refreshTopologies(),
+      ]);
+      set({
+        loading: false,
+        toast: `Bentornato ${res.user.full_name}! Dati e topologia sincronizzati dal cloud.`,
+      });
+    } catch (err) {
+      set({ loading: false });
+      throw err;
+    }
+  },
+
+  registerUser: async (payload) => {
+    set({ loading: true, error: null });
+    try {
+      const res = await api.authRegister(payload);
+      setStoredToken(res.token);
+      set({
+        user: res.user,
+        guestMode: false,
+        lastSyncedAt: new Date().toISOString(),
+      });
+      await Promise.all([
+        get().refreshDashboard(),
+        get().refreshChains(),
+        get().refreshTopologies(),
+      ]);
+      set({
+        loading: false,
+        toast: `Account "${res.user.username}" creato e sincronizzato nel database!`,
+      });
+    } catch (err) {
+      set({ loading: false });
+      throw err;
+    }
+  },
+
+  logoutUser: async () => {
+    try {
+      await api.authLogout();
+    } catch {
+      // ignore
+    }
+    setStoredToken(null);
+    set({
+      user: null,
+      guestMode: false,
+      lastSyncedAt: null,
+      toast: 'Disconnesso. Accedi per sincronizzare il tuo workspace.',
+    });
+  },
+
+  enterGuestMode: () => {
+    set({ guestMode: true });
+  },
+
+  openAuthScreen: () => {
+    set({ guestMode: false });
+  },
+
+  syncNow: async (silent = false) => {
+    const user = get().user;
+    const simState = get().simState;
+    if (!user || !simState) return;
+    set({ syncing: true });
+    try {
+      const res = await api.putSyncState({
+        active_tab: get().activeTab,
+        topology: simState.topology,
+      });
+      await Promise.all([
+        get().refreshDashboard(),
+        get().refreshChains(),
+        get().refreshTopologies(),
+      ]);
+      set({
+        syncing: false,
+        lastSyncedAt: res.updated_at,
+        ...(silent ? {} : { toast: 'Workspace sincronizzato su Cloud Database.' }),
+      });
+    } catch (err) {
+      set({
+        syncing: false,
+        ...(silent ? {} : { error: err instanceof Error ? err.message : 'Errore sincronizzazione' }),
+      });
+    }
   },
 
   init: async () => {
     set({ loading: true, error: null });
     try {
+      let currentUser: AuthUser | null = null;
+      const token = getStoredToken();
+      if (token) {
+        try {
+          const me = await api.authMe();
+          currentUser = me.user;
+          set({ user: currentUser });
+          const restored = await api.restoreSyncState();
+          if (restored.restored && restored.state) {
+            set({
+              simState: restored.state,
+              activeTab: (restored.active_tab as ActiveTab) || 'dashboard',
+              lastSyncedAt: restored.last_synced_at,
+            });
+          }
+        } catch {
+          setStoredToken(null);
+        }
+      }
+
       const [state, dash, devCat, atkCat, chainsRes, toposRes] = await Promise.all([
         api.getState(),
         api.getDashboard(),
@@ -85,6 +249,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
         api.getTopologies(),
       ]);
       set({
+        authChecked: true,
         simState: state,
         dashboard: dash,
         deviceCatalog: devCat.devices,
@@ -96,6 +261,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       });
     } catch (err) {
       set({
+        authChecked: true,
         loading: false,
         error: err instanceof Error ? err.message : 'Impossibile connettersi al backend API',
       });
@@ -149,6 +315,9 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
     if (cur) {
       set({ simState: { ...cur, topology: res.topology } });
     }
+    if (get().user) {
+      set({ lastSyncedAt: new Date().toISOString() });
+    }
     await get().refreshDashboard();
   },
 
@@ -158,6 +327,9 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       const res = await api.loadPreset(preset);
       get().applySimState(res.state);
       await get().refreshTopologies();
+      if (get().user) {
+        await get().syncNow(true);
+      }
       set({
         loading: false,
         toast:

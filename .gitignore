@@ -11,6 +11,7 @@ dist/
 *.spec
 *.db
 *.sqlite3
+*.exe
 
 # Node / Frontend
 frontend/node_modules/
