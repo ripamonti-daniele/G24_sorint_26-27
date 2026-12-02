@@ -926,6 +926,9 @@ def _resolve_frontend_dist() -> Optional[Path]:
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidates.append(Path(meipass) / "frontend_dist")
+    app_root = Path(__file__).resolve().parents[2]
+    candidates.append(app_root / "frontend_dist")
+    candidates.append(app_root / "frontend" / "dist")
     candidates.append(Path(__file__).resolve().parents[3] / "frontend" / "dist")
     for cand in candidates:
         if (cand / "index.html").is_file():

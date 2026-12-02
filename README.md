@@ -21,6 +21,17 @@ Piattaforma interattiva full-stack per la simulazione deterministica di infrastr
 
 ---
 
+## Deploy Online (Pubblicazione Web HTTPS + WebSocket)
+
+Il repository include un `Dockerfile` multi-stage unico (build React + server FastAPI/WebSocket sulla stessa porta `$PORT`) oltre ai manifest `render.yaml` e `railway.toml`:
+
+- **Deploy su Render (1 clic da GitHub, piano Free disponibile)**:
+  Apri https://render.com/deploy?repo=https://github.com/ripamonti-daniele/G24_sorint_26-27 (legge automaticamente `render.yaml` e `Dockerfile`).
+- **Deploy su Railway**:
+  Collega la repository GitHub su Railway (rileva automaticamente `railway.toml` e `Dockerfile`, con supporto PostgreSQL opzionale via `DATABASE_URL`).
+
+---
+
 ## Avvio Rapido in 1 Solo Step (Consigliato su Windows)
 
 - **Opzione A — Eseguibile Standalone (`EnterpriseCyberRange.exe`)**:
