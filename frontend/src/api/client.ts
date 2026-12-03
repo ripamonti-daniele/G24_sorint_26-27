@@ -20,6 +20,24 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
 const TOKEN_STORAGE_KEY = 'ecr_auth_token';
+const SESSION_STORAGE_KEY = 'ecr_session_id';
+
+export function getOrCreateSessionId(): string {
+  try {
+    let sid = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!sid || !/^[A-Za-z0-9_-]{4,64}$/.test(sid)) {
+      const rand =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '')
+          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      sid = `s_${rand}`.slice(0, 48);
+      localStorage.setItem(SESSION_STORAGE_KEY, sid);
+    }
+    return sid;
+  } catch {
+    return `s_${Date.now().toString(36)}`;
+  }
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -40,10 +58,12 @@ export function setStoredToken(token: string | null): void {
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const token = getStoredToken();
+  const sessionId = getOrCreateSessionId();
   const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      'X-Session-Id': sessionId,
       ...authHeader,
       ...(options?.headers || {}),
     },
@@ -308,7 +328,10 @@ export function createSimulationSocket(
   const baseHost = import.meta.env.VITE_WS_URL
     ? import.meta.env.VITE_WS_URL
     : `${proto}//${window.location.host}`;
-  const ws = new WebSocket(`${baseHost}/ws/simulation/active`);
+  const sid = encodeURIComponent(getOrCreateSessionId());
+  const tok = getStoredToken();
+  const qs = tok ? `session_id=${sid}&token=${encodeURIComponent(tok)}` : `session_id=${sid}`;
+  const ws = new WebSocket(`${baseHost}/ws/simulation/active?${qs}`);
 
   ws.onopen = () => onStatusChange(true);
   ws.onclose = () => onStatusChange(false);

@@ -71,6 +71,40 @@ interface CyberStore {
 let socketInstance: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 
+function connectSimulationWs(
+  force: boolean,
+  onState: (state: SimulationState) => void,
+  onStatusChange: (connected: boolean) => void
+): void {
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (force && socketInstance) {
+    socketInstance.onopen = null;
+    socketInstance.onclose = null;
+    socketInstance.onerror = null;
+    socketInstance.onmessage = null;
+    try {
+      socketInstance.close();
+    } catch {
+      // ignore close errors
+    }
+    socketInstance = null;
+  }
+  if (socketInstance && socketInstance.readyState <= WebSocket.OPEN) return;
+
+  socketInstance = createSimulationSocket(onState, (connected) => {
+    onStatusChange(connected);
+    if (!connected && reconnectTimer === null) {
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connectSimulationWs(false, onState, onStatusChange);
+      }, 3000);
+    }
+  });
+}
+
 export const useCyberStore = create<CyberStore>((set, get) => ({
   activeTab: 'dashboard',
   setActiveTab: (tab) => {
@@ -131,6 +165,11 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
         get().refreshChains(),
         get().refreshTopologies(),
       ]);
+      connectSimulationWs(
+        true,
+        (state) => get().applySimState(state),
+        (connected) => set({ wsConnected: connected })
+      );
       set({
         loading: false,
         toast: `Bentornato ${res.user.full_name}! Dati e topologia sincronizzati dal cloud.`,
@@ -156,6 +195,11 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
         get().refreshChains(),
         get().refreshTopologies(),
       ]);
+      connectSimulationWs(
+        true,
+        (state) => get().applySimState(state),
+        (connected) => set({ wsConnected: connected })
+      );
       set({
         loading: false,
         toast: `Account "${res.user.username}" creato e sincronizzato nel database!`,
@@ -179,6 +223,12 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       lastSyncedAt: null,
       toast: 'Disconnesso. Accedi per sincronizzare il tuo workspace.',
     });
+    connectSimulationWs(
+      true,
+      (state) => get().applySimState(state),
+      (connected) => set({ wsConnected: connected })
+    );
+    await Promise.all([get().refreshState(), get().refreshDashboard(), get().refreshTopologies()]).catch(() => {});
   },
 
   enterGuestMode: () => {
@@ -267,22 +317,11 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       });
     }
 
-    const connectWs = () => {
-      if (socketInstance && socketInstance.readyState <= WebSocket.OPEN) return;
-      socketInstance = createSimulationSocket(
-        (state) => get().applySimState(state),
-        (connected) => {
-          set({ wsConnected: connected });
-          if (!connected && reconnectTimer === null) {
-            reconnectTimer = window.setTimeout(() => {
-              reconnectTimer = null;
-              connectWs();
-            }, 3000);
-          }
-        }
-      );
-    };
-    connectWs();
+    connectSimulationWs(
+      false,
+      (state) => get().applySimState(state),
+      (connected) => set({ wsConnected: connected })
+    );
   },
 
   refreshDashboard: async () => {

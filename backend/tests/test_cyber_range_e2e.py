@@ -499,3 +499,126 @@ def test_15_auth_registration_login_and_cloud_sync():
         restored = client.post("/api/sync/restore", headers=hdr_a2).json()
         assert restored["restored"] is True
         assert restored["state"]["topology"]["id"] == "alice-private-topo"
+
+
+def test_16_public_overview_security_headers_cors_and_rate_limit():
+    """Verify public /about + /api/public/overview, HTTP security headers, CORS allowlist, and rate limiter."""
+    with TestClient(api_main.app) as client:
+        # 1. Public unauthenticated overview endpoints (HTML + JSON)
+        about_res = client.get("/about")
+        assert about_res.status_code == 200
+        assert "Enterprise Cyber Range" in about_res.text
+        assert "VLAN" in about_res.text
+
+        pub_res = client.get("/api/public/overview")
+        assert pub_res.status_code == 200
+        pub = pub_res.json()
+        assert pub["counts"]["device_templates"] == len(DEVICE_CATALOG)
+        assert pub["counts"]["attack_techniques"] == len(ATTACK_CATALOG)
+        assert len(pub["reference_vlans"]) >= 8
+
+        # 2. HTTP Security Headers on API, /about, and Swagger /docs
+        for path in ("/about", "/api/public/overview"):
+            r = client.get(path)
+            assert r.headers.get("x-content-type-options") == "nosniff"
+            assert r.headers.get("x-frame-options") == "DENY"
+            assert r.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+            assert "frame-ancestors 'none'" in r.headers.get("content-security-policy", "")
+
+        docs_res = client.get("/docs")
+        assert docs_res.status_code == 200
+        assert "cdn.jsdelivr.net" in docs_res.headers.get("content-security-policy", "")
+
+        # 3. CORS Origin restriction
+        allowed_res = client.get(
+            "/api/public/overview",
+            headers={"Origin": "https://enterprise-cyber-range-production.up.railway.app"},
+        )
+        assert (
+            allowed_res.headers.get("access-control-allow-origin")
+            == "https://enterprise-cyber-range-production.up.railway.app"
+        )
+        blocked_res = client.get(
+            "/api/public/overview",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert "access-control-allow-origin" not in blocked_res.headers
+
+        # 4. Rate limiter on /api/auth/login (limit = 12 / 60s)
+        for _ in range(12):
+            r = client.post("/api/auth/login", json={"identifier": "nobody", "password": "wrongpassword"})
+            assert r.status_code == 401
+        limited = client.post("/api/auth/login", json={"identifier": "nobody", "password": "wrongpassword"})
+        assert limited.status_code == 429
+        assert int(limited.headers.get("retry-after", "0")) >= 1
+
+
+def test_17_multi_session_isolation_and_require_auth(monkeypatch):
+    """Verify per-session REST/WS isolation and configurable REQUIRE_AUTH gate."""
+    from starlette.websockets import WebSocketDisconnect
+
+    with TestClient(api_main.app) as client:
+        hdr_a = {"X-Session-Id": "guest_alpha_1111"}
+        hdr_b = {"X-Session-Id": "guest_beta_2222"}
+
+        # Guest A loads protected preset & runs an attack
+        assert client.post("/api/topologies/preset/protected", headers=hdr_a).status_code == 200
+        run_a = client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=hdr_a,
+        )
+        assert run_a.status_code == 200
+        assert run_a.json()["tick"] >= 1
+        assert run_a.json()["topology"]["id"] == "sorint-msp-protected"
+
+        # Guest B remains completely isolated on clean default topology
+        state_b = client.get("/api/simulation/state", headers=hdr_b).json()
+        assert state_b["tick"] == 0
+        assert state_b["status"] == "idle"
+        assert state_b["topology"]["id"] == "sorint-msp-default"
+
+        # WebSocket session isolation check
+        with client.websocket_connect("/ws/simulation/active?session_id=guest_alpha_1111") as ws_a:
+            msg_a = ws_a.receive_json()
+            assert msg_a["data"]["topology"]["id"] == "sorint-msp-protected"
+        with client.websocket_connect("/ws/simulation/active?session_id=guest_beta_2222") as ws_b:
+            msg_b = ws_b.receive_json()
+            assert msg_b["data"]["topology"]["id"] == "sorint-msp-default"
+            assert msg_b["data"]["tick"] == 0
+
+        # Register authenticated user Alice -> isolated user workspace
+        reg = client.post("/api/auth/register", json={
+            "username": "alice_iso",
+            "email": "alice_iso@sorintlab.example",
+            "password": "password123",
+        })
+        assert reg.status_code == 200
+        tok_alice = reg.json()["token"]
+        hdr_alice = {"Authorization": f"Bearer {tok_alice}"}
+
+        # Enable strict REQUIRE_AUTH policy dynamically
+        monkeypatch.setenv("REQUIRE_AUTH", "true")
+
+        # Public informational/health routes stay accessible
+        assert client.get("/api/public/overview").status_code == 200
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/about").status_code == 200
+
+        # Operational routes reject unauthenticated guests with 401
+        assert client.get("/api/dashboard/summary", headers=hdr_b).status_code == 401
+        assert client.get("/api/topologies", headers=hdr_b).status_code == 401
+        assert client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=hdr_b,
+        ).status_code == 401
+
+        # Authenticated user passes REQUIRE_AUTH cleanly on REST & WS
+        assert client.get("/api/dashboard/summary", headers=hdr_alice).status_code == 200
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/simulation/active?session_id=guest_beta_2222") as ws_denied:
+                ws_denied.receive_json()
+        with client.websocket_connect(f"/ws/simulation/active?token={tok_alice}") as ws_alice:
+            msg_alice = ws_alice.receive_json()
+            assert msg_alice["type"] == "simulation_state"
