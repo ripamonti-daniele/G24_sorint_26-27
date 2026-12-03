@@ -6,7 +6,7 @@
 Progetto/
 ├── backend/
 │   ├── app/
-│   │   ├── api/main.py                  # REST API + WebSocket live /ws/simulation/{id}
+│   │   ├── api/main.py                  # REST API + POST /api/ws/ticket + WS /ws/simulation/{id}?ticket=...
 │   │   ├── db/storage.py                # Persistenza PostgreSQL (SQLAlchemy 2.0) / SQLite
 │   │   ├── engines/
 │   │   │   ├── academy_engine.py        # 14 Moduli, Drill Supply Chain, Quiz Engine
@@ -19,8 +19,8 @@ Progetto/
 │   │   ├── models/
 │   │   │   ├── device_catalog.py        # 55 template dispositivi enterprise
 │   │   │   └── schemas.py               # Modelli Pydantic v2
-│   │   └── topologies/sorint_msp.py     # Topologia preconfigurata MSP (12 zone, 10 VLAN, 34 nodi)
-│   ├── tests/test_cyber_range_e2e.py    # Suite E2E certificata (TEST 1 – TEST 14)
+│   │   └── topologies/sorint_msp.py     # Topologia preconfigurata MSP (13 zone, 10 VLAN, 36 dispositivi + Internet)
+│   ├── tests/test_cyber_range_e2e.py    # Suite E2E certificata (TEST 1 – TEST 21)
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/
@@ -49,4 +49,17 @@ Progetto/
 2. **Raggiungibilità L2/L3 (`NetworkEngine.check_reachability`)**: valida appartenenza IP/subnet, presenza gateway, VLAN access/trunk, isolamento VLAN (`VlanConfig.isolated`), attraversamento Router/Switch L3, regole Firewall/NGFW ordinate per priorità, policy di segmentazione multi-tenant e Zero Trust.
 3. **Valutazione Difese (`DefenseEngine.evaluate_attack_against_target`)**: incrocia i sensori attivi (SIEM/EDR/IDS/IPS/WAF/NDR/VulnScanner) e valuta il blocco deterministico in base alle difese abilitate, al livello di maturità e alle protezioni sul dispositivo target.
 4. **Impatto & Propagazione (`_apply_attack_impact` & `_propagate`)**: aggiorna stato dispositivo (`compromised`, `encrypted`, `down`, `degraded`), disponibilità, latenza, CPU, credenziali compromesse e propaga lungo i soli percorsi effettivamente raggiungibili (rispettando `immutable_backup`, `hosted_on`, `depends_on` e difese sui vicini).
-5. **Telemetria & Rischio**: emette eventi in tempo reale via WebSocket verso `SocEngine` e ricalcola il `RiskAnalysisReport` tramite `RiskEngine`.
+5. **Telemetria & Rischio**: emette eventi in tempo reale via WebSocket (canale autenticato tramite ticket monouso opaco TTL 20s emesso da `POST /api/ws/ticket`, senza JWT in query string) verso `SocEngine` e ricalcola il `RiskAnalysisReport` tramite `RiskEngine`.
+
+## Sicurezza, Isolamento Sessioni e Variabili d'Ambiente
+
+- **Pool separati**: `AppRuntime` separa `auth_sessions` (`user:<id>`, max 200) e `guest_sessions` (`sess:<X-Session-Id>`, max 80) impedendo l'eviction DoS degli utenti autenticati; la creazione di nuove sessioni ospite è limitata per IP (10/min).
+- **Rate Limiting Proxy-Aware**: `SlidingWindowRateLimiter` con memoria limitata (`max_keys=2000`) ed estrazione IP tramite `TRUSTED_PROXY_HOPS` su endpoint auth, ticket WS, simulazione e analisi Monte Carlo.
+
+| Variabile | Default | Descrizione |
+|---|---|---|
+| `DATABASE_URL` | *(SQLite fallback)* | Stringa di connessione PostgreSQL di produzione. |
+| `ALLOWED_ORIGINS` | Railway URL + `localhost` | Origini consentite dal middleware CORS. |
+| `REQUIRE_AUTH` | `false` | Se `true`, impone autenticazione Bearer su tutte le API operative e WS. |
+| `ENABLE_DOCS` | `!REQUIRE_AUTH` | Espone o nasconde `/docs`, `/redoc` e `/openapi.json`. |
+| `TRUSTED_PROXY_HOPS` | `1` su Railway / `0` locale | Numero di hop reverse proxy affidabili da destra in `X-Forwarded-For`. |

@@ -25,17 +25,17 @@ const SESSION_STORAGE_KEY = 'ecr_session_id';
 export function getOrCreateSessionId(): string {
   try {
     let sid = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!sid || !/^[A-Za-z0-9_-]{4,64}$/.test(sid)) {
+    if (!sid || !/^[a-zA-Z0-9_-]{8,64}$/.test(sid)) {
       const rand =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID().replace(/-/g, '')
-          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+          : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       sid = `s_${rand}`.slice(0, 48);
       localStorage.setItem(SESSION_STORAGE_KEY, sid);
     }
     return sid;
   } catch {
-    return `s_${Date.now().toString(36)}`;
+    return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   }
 }
 
@@ -318,9 +318,16 @@ export const api = {
     request<{ history: QuizProgressEntry[] }>(
       `/api/academy/quiz/progress?user_id=${encodeURIComponent(userId)}`
     ),
+
+  // Single-use WebSocket ticket (eliminates JWT / session secrets from WS URLs)
+  getWsTicket: () =>
+    request<{ ticket: string; expires_in: number }>('/api/ws/ticket', {
+      method: 'POST',
+    }),
 };
 
 export function createSimulationSocket(
+  ticket: string,
   onState: (state: SimulationState) => void,
   onStatusChange: (connected: boolean) => void
 ): WebSocket {
@@ -328,10 +335,7 @@ export function createSimulationSocket(
   const baseHost = import.meta.env.VITE_WS_URL
     ? import.meta.env.VITE_WS_URL
     : `${proto}//${window.location.host}`;
-  const sid = encodeURIComponent(getOrCreateSessionId());
-  const tok = getStoredToken();
-  const qs = tok ? `session_id=${sid}&token=${encodeURIComponent(tok)}` : `session_id=${sid}`;
-  const ws = new WebSocket(`${baseHost}/ws/simulation/active?${qs}`);
+  const ws = new WebSocket(`${baseHost}/ws/simulation/active?ticket=${encodeURIComponent(ticket)}`);
 
   ws.onopen = () => onStatusChange(true);
   ws.onclose = () => onStatusChange(false);

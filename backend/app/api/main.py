@@ -8,6 +8,7 @@ import asyncio
 import copy
 import os
 import re
+import secrets
 import sys
 import time
 import uuid
@@ -16,9 +17,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -167,7 +168,7 @@ def _extract_token(authorization: Optional[str]) -> Optional[str]:
     return authorization.strip() or None
 
 
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
 
 _DEFAULT_ALLOWED_ORIGINS = [
     "https://enterprise-cyber-range-production.up.railway.app",
@@ -180,6 +181,25 @@ _DEFAULT_ALLOWED_ORIGINS = [
 
 def _require_auth_enabled() -> bool:
     return os.getenv("REQUIRE_AUTH", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _docs_enabled() -> bool:
+    raw = os.getenv("ENABLE_DOCS")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return not _require_auth_enabled()
+
+
+def _trusted_proxy_hops() -> int:
+    raw = os.getenv("TRUSTED_PROXY_HOPS")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            return 0
+    if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PUBLIC_DOMAIN"):
+        return 1
+    return 0
 
 
 def _build_allowed_origins() -> List[str]:
@@ -195,40 +215,84 @@ def _build_allowed_origins() -> List[str]:
     return origins
 
 
-def _client_ip(request: Request) -> str:
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        parts = [p.strip() for p in xff.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
+def _get_client_ip(request: Request) -> str:
+    hops = _trusted_proxy_hops()
+    if hops > 0:
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                idx = max(0, len(parts) - hops)
+                return parts[idx]
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
     return request.client.host if request.client else "unknown"
 
 
-class SlidingWindowRateLimiter:
-    """Thread/async-loop friendly in-memory sliding-window rate limiter."""
+def _validate_session_id(x_session_id: Optional[str]) -> Optional[str]:
+    if x_session_id is None:
+        return None
+    sid = x_session_id.strip()
+    if not sid:
+        return None
+    if not _SESSION_ID_RE.match(sid):
+        raise HTTPException(
+            status_code=400,
+            detail="Header X-Session-Id non valido: richiesti 8-64 caratteri alfanumerici, '_' o '-'.",
+        )
+    return sid
 
-    def __init__(self) -> None:
-        self._buckets: Dict[str, deque] = {}
+
+class SlidingWindowRateLimiter:
+    """Thread/async-loop friendly in-memory sliding-window rate limiter with bounded memory."""
+
+    def __init__(self, max_keys: int = 2000) -> None:
+        self.max_keys = max_keys
+        self._buckets: Dict[str, Tuple[int, deque]] = {}
+        self._last_prune: float = time.monotonic()
+
+    def _prune(self, now: float) -> None:
+        expired_keys: List[str] = []
+        for k, (win, dq) in self._buckets.items():
+            cutoff = now - win
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._buckets.pop(k, None)
+        while len(self._buckets) >= self.max_keys:
+            oldest_key = min(
+                self._buckets.keys(),
+                key=lambda k: self._buckets[k][1][-1] if self._buckets[k][1] else 0.0,
+            )
+            self._buckets.pop(oldest_key, None)
+        self._last_prune = now
 
     def check(self, key: str, limit: int, window_seconds: int = 60) -> Tuple[bool, int]:
         now = time.monotonic()
-        bucket = self._buckets.setdefault(key, deque())
+        if (now - self._last_prune) > 30.0 or len(self._buckets) >= self.max_keys:
+            self._prune(now)
+        entry = self._buckets.get(key)
+        if entry is None:
+            dq: deque = deque()
+            self._buckets[key] = (window_seconds, dq)
+        else:
+            _, dq = entry
         cutoff = now - window_seconds
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        if len(bucket) >= limit:
-            retry_after = max(1, int(window_seconds - (now - bucket[0])) + 1)
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            retry_after = max(1, int(window_seconds - (now - dq[0])) + 1)
             return False, retry_after
-        bucket.append(now)
+        dq.append(now)
         return True, 0
 
 
 def _enforce_rate_limit(request: Request, bucket: str, limit: int, window_seconds: int = 60) -> None:
     rt = get_runtime()
-    ip = _client_ip(request)
+    ip = _get_client_ip(request)
     allowed, retry_after = rt.rate_limiter.check(f"{bucket}:{ip}", limit=limit, window_seconds=window_seconds)
     if not allowed:
         raise HTTPException(
@@ -307,16 +371,26 @@ class SessionContext:
 
 
 class AppRuntime:
-    MAX_SESSIONS = 80
+    MAX_AUTH_SESSIONS = 200
+    MAX_GUEST_SESSIONS = 80
+    MAX_SESSIONS = MAX_GUEST_SESSIONS
     SESSION_TTL_SECONDS = 6 * 3600
+    MAX_WS_TICKETS = 500
+    WS_TICKET_TTL_SECONDS = 20
 
     def __init__(self):
         self.repo = CyberRangeRepository()
         self.academy = AcademyEngine()
         self.rate_limiter = SlidingWindowRateLimiter()
-        self.sessions: Dict[str, SessionContext] = {}
+        self.auth_sessions: Dict[str, SessionContext] = {}
+        self.guest_sessions: Dict[str, SessionContext] = {}
+        self.ws_tickets: Dict[str, Tuple[str, float]] = {}
         self._seed_presets()
         self.get_session("default")
+
+    @property
+    def sessions(self) -> Dict[str, SessionContext]:
+        return {**self.auth_sessions, **self.guest_sessions}
 
     @property
     def default_session(self) -> SessionContext:
@@ -341,44 +415,55 @@ class AppRuntime:
         if "sorint-msp-protected" not in existing:
             self.repo.save_topology(build_sorint_msp_topology(protected_preset=True))
 
-    def _evict_stale_sessions(self) -> None:
+    def _evict_pool(self, pool: Dict[str, SessionContext], max_size: int, protected_key: Optional[str] = None) -> None:
         now = time.monotonic()
         expired = [
-            k for k, ctx in self.sessions.items()
-            if k != "default"
+            k for k, ctx in pool.items()
+            if k != protected_key
             and (now - ctx.last_accessed) > self.SESSION_TTL_SECONDS
             and not ctx.ws_manager.clients
             and not (ctx.stream_task and not ctx.stream_task.done())
         ]
         for k in expired:
-            self.sessions.pop(k, None)
-        while len(self.sessions) >= self.MAX_SESSIONS:
+            pool.pop(k, None)
+        while len(pool) >= max_size:
             candidates = [
-                (ctx.last_accessed, k) for k, ctx in self.sessions.items()
-                if k != "default"
+                (ctx.last_accessed, k) for k, ctx in pool.items()
+                if k != protected_key
                 and not ctx.ws_manager.clients
                 and not (ctx.stream_task and not ctx.stream_task.done())
             ]
             if not candidates:
-                candidates = [(ctx.last_accessed, k) for k, ctx in self.sessions.items() if k != "default"]
+                candidates = [(ctx.last_accessed, k) for k, ctx in pool.items() if k != protected_key]
             if not candidates:
                 break
             candidates.sort()
             _, oldest_key = candidates[0]
-            old_ctx = self.sessions.pop(oldest_key, None)
+            old_ctx = pool.pop(oldest_key, None)
             if old_ctx and old_ctx.stream_task and not old_ctx.stream_task.done():
                 old_ctx.stream_task.cancel()
 
+    def has_session(self, key: str) -> bool:
+        pool = self.auth_sessions if key.startswith("user:") else self.guest_sessions
+        return key in pool
+
     def get_session(self, key: str = "default") -> SessionContext:
-        ctx = self.sessions.get(key)
+        is_auth = key.startswith("user:")
+        pool = self.auth_sessions if is_auth else self.guest_sessions
+        max_size = self.MAX_AUTH_SESSIONS if is_auth else self.MAX_GUEST_SESSIONS
+        protected = None if is_auth else "default"
+
+        ctx = pool.get(key)
         if ctx is not None:
             ctx.touch()
             return ctx
-        if len(self.sessions) >= self.MAX_SESSIONS or len(self.sessions) > 20:
-            self._evict_stale_sessions()
+
+        if len(pool) >= max_size or len(pool) > 20:
+            self._evict_pool(pool, max_size=max_size, protected_key=protected)
+
         topo: Optional[Topology] = None
         owner_id: Optional[str] = None
-        if key.startswith("user:"):
+        if is_auth:
             owner_id = key.split(":", 1)[1]
             ws = self.repo.load_user_workspace(owner_id)
             if ws and ws.get("topology"):
@@ -386,8 +471,32 @@ class AppRuntime:
         if topo is None:
             topo = build_sorint_msp_topology(protected_preset=False)
         ctx = SessionContext(key=key, topology=topo, owner_id=owner_id)
-        self.sessions[key] = ctx
+        pool[key] = ctx
         return ctx
+
+    def issue_ws_ticket(self, session_key: str) -> str:
+        now = time.monotonic()
+        expired = [t for t, (_, exp) in self.ws_tickets.items() if now > exp]
+        for t in expired:
+            self.ws_tickets.pop(t, None)
+        while len(self.ws_tickets) >= self.MAX_WS_TICKETS:
+            oldest = min(self.ws_tickets.keys(), key=lambda t: self.ws_tickets[t][1])
+            self.ws_tickets.pop(oldest, None)
+        ticket = secrets.token_urlsafe(32)
+        self.ws_tickets[ticket] = (session_key, now + self.WS_TICKET_TTL_SECONDS)
+        return ticket
+
+    def consume_ws_ticket(self, ticket: Optional[str]) -> Optional[str]:
+        if not ticket:
+            return None
+        entry = self.ws_tickets.pop(ticket, None)
+        now = time.monotonic()
+        if not entry:
+            return None
+        session_key, expires_at = entry
+        if now > expires_at:
+            return None
+        return session_key
 
     def persist_if_completed(self, ctx: SessionContext, scenario_name: str, owner_id: Optional[str] = None) -> None:
         if ctx.engine.status == "completed":
@@ -406,7 +515,7 @@ class AppRuntime:
         await self.default_session.broadcast_state()
 
     async def cancel_stream(self) -> None:
-        for ctx in list(self.sessions.values()):
+        for ctx in list(self.auth_sessions.values()) + list(self.guest_sessions.values()):
             await ctx.cancel_stream()
 
     async def run_stream_loop(self, ctx: SessionContext, scenario_name: str) -> None:
@@ -435,6 +544,7 @@ def get_runtime() -> AppRuntime:
 
 
 def get_session_ctx(
+    request: Request,
     authorization: Optional[str] = Header(default=None),
     x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
 ) -> SessionContext:
@@ -447,8 +557,10 @@ def get_session_ctx(
         return ctx
     if _require_auth_enabled():
         raise HTTPException(status_code=401, detail="Autenticazione richiesta per accedere alla piattaforma")
-    sid = (x_session_id or "").strip()
-    ws_key = f"sess:{sid}" if (sid and _SESSION_ID_RE.match(sid)) else "default"
+    sid = _validate_session_id(x_session_id)
+    ws_key = f"sess:{sid}" if sid else "default"
+    if not rt.has_session(ws_key):
+        _enforce_rate_limit(request, "guest_session_create", limit=10, window_seconds=60)
     return rt.get_session(ws_key)
 
 
@@ -461,7 +573,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Enterprise Cyber Range API (SORINT Lab Model)",
-    version="2.0.0",
+    version="2.1.0",
     description="Interactive Infrastructure, Cyber Attack Simulation, SOC & Defense Center, Academy, and Risk Analysis API.",
     lifespan=lifespan,
 )
@@ -500,9 +612,13 @@ _APP_CSP = (
 
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
-    response = await call_next(request)
     path = request.url.path
-    is_docs = path.startswith("/docs") or path.startswith("/redoc")
+    norm_path = path.rstrip("/") or "/"
+    is_docs = norm_path in ("/docs", "/docs/oauth2-redirect", "/redoc") or path == "/openapi.json"
+    if is_docs and not _docs_enabled():
+        response = JSONResponse(status_code=404, content={"detail": "Not Found"})
+    else:
+        response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -525,6 +641,7 @@ def register_user(
     x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "auth_register", limit=10, window_seconds=60)
+    sid = _validate_session_id(x_session_id)
     rt = get_runtime()
     try:
         user = rt.repo.create_user(
@@ -537,8 +654,7 @@ def register_user(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     token = rt.repo.create_session(user["id"])
-    sid = (x_session_id or "").strip()
-    source_key = f"sess:{sid}" if (sid and _SESSION_ID_RE.match(sid)) else "default"
+    source_key = f"sess:{sid}" if (sid and rt.has_session(f"sess:{sid}")) else "default"
     initial_topo = copy.deepcopy(rt.get_session(source_key).engine.topology)
     rt.repo.save_user_workspace(user["id"], "dashboard", initial_topo)
     user_ctx = rt.get_session(f"user:{user['id']}")
@@ -638,14 +754,17 @@ async def restore_sync_state(user: Dict[str, Any] = Depends(require_user)) -> Di
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     rt = get_runtime()
-    default_ctx = rt.default_session
+    default_ctx = rt.guest_sessions.get("default")
     return {
         "status": "ok",
         "database": "postgresql" if rt.repo._use_postgres else "sqlite",
         "require_auth": _require_auth_enabled(),
-        "active_sessions": len(rt.sessions),
-        "active_simulation_id": default_ctx.engine.simulation_id,
-        "active_topology_id": default_ctx.engine.topology.id,
+        "docs_enabled": _docs_enabled(),
+        "active_sessions": len(rt.auth_sessions) + len(rt.guest_sessions),
+        "active_auth_sessions": len(rt.auth_sessions),
+        "active_guest_sessions": len(rt.guest_sessions),
+        "active_simulation_id": default_ctx.engine.simulation_id if default_ctx else None,
+        "active_topology_id": default_ctx.engine.topology.id if default_ctx else None,
         "attacks_count": len(ATTACK_CATALOG),
         "devices_catalog_count": len(DEVICE_CATALOG),
     }
@@ -656,9 +775,18 @@ def public_overview() -> Dict[str, Any]:
     """Public non-sensitive summary for external readers, crawlers, and integrations."""
     ref_topo = build_sorint_msp_topology(protected_preset=False)
     ref_devices = [d for d in ref_topo.devices if d.device_type != "internet"]
+    docs_on = _docs_enabled()
+    links: Dict[str, str] = {
+        "app": "/",
+        "about": "/about",
+        "health": "/api/health",
+    }
+    if docs_on:
+        links["api_docs"] = "/docs"
     return {
         "platform": "Enterprise Cyber Range — SORINT.lab MSP Simulation Platform",
-        "version": "2.0.0",
+        "version": "2.1.0",
+        "docs_enabled": docs_on,
         "description": (
             "Piattaforma interattiva didattica e tecnica per modellare infrastrutture Managed IT Services "
             "multi-tenant (SORINT.lab model), simulare catene di attacco informatico e testare risposte SOC/SOAR."
@@ -666,15 +794,15 @@ def public_overview() -> Dict[str, Any]:
         "access_policy": {
             "require_auth": _require_auth_enabled(),
             "guest_mode_enabled": not _require_auth_enabled(),
-            "session_isolation": "Per-user Bearer workspace (user:<id>) & per-browser X-Session-Id sandbox (sess:<id>)",
+            "session_isolation": "Isolated auth (user:<id>) & guest (sess:<id>) workspace pools; single-use WS tickets",
         },
         "modules": [
             {"id": "dashboard", "name": "Dashboard Operativa", "summary": "KPI infrastruttura, stato difese, vulnerabilità simulate, alert SOC e risk score."},
-            {"id": "network-lab", "name": "Enterprise Network Lab", "summary": "Editor visuale tipo Packet Tracer con 46 template dispositivi, VLAN, firewall ACL, routing L2/L3 e multi-tenant MSP."},
-            {"id": "attack-sim", "name": "Simulatore Attacchi & Kill Chain", "summary": "Motore deterministico con 15 tecniche MITRE ATT&CK, 6 attack chain pronte, builder custom e live streaming WebSocket."},
-            {"id": "soc-defense", "name": "SOC & Defense Center", "summary": "Alert triage SIEM, isolamento host, blocchi firewall, scansioni vulnerabilità, SOAR containment e comparatore Config A vs B."},
+            {"id": "network-lab", "name": "Enterprise Network Lab", "summary": f"Editor visuale tipo Packet Tracer con {len(DEVICE_CATALOG)} template dispositivi, VLAN, firewall ACL, routing L2/L3 e multi-tenant MSP."},
+            {"id": "attack-sim", "name": "Simulatore Attacchi & Kill Chain", "summary": f"Motore deterministico con {len(ATTACK_CATALOG)} tecniche MITRE ATT&CK, {len(PREBUILT_ATTACK_CHAINS)} attack chain pronte, builder custom e live streaming WebSocket."},
+            {"id": "soc-defense", "name": "SOC & Defense Center", "summary": f"Alert triage SIEM, isolamento host, blocchi firewall, scansioni vulnerabilità, SOAR containment, {len(ref_topo.defenses)} controlli difesa e comparatore Config A vs B."},
             {"id": "academy", "name": "Cybersecurity Academy", "summary": "Moduli guidati, drill investigativi interattivi su topologia reale e quiz con storico."},
-            {"id": "risk-impact", "name": "Risk & Impact Analysis", "summary": "Valutazione esecutiva esposizione multi-tenant, impatto SLA MSP, perdite stimate e raccomandazioni prioritizzate."},
+            {"id": "risk-impact", "name": "Risk & Impact Analysis", "summary": "Valutazione esecutiva esposizione multi-tenant, impatto SLA MSP, perdite stimate (Monte Carlo 1.000 run) e raccomandazioni prioritizzate."},
         ],
         "counts": {
             "device_templates": len(DEVICE_CATALOG),
@@ -705,12 +833,7 @@ def public_overview() -> Dict[str, Any]:
             }
             for a in ATTACK_CATALOG
         ],
-        "links": {
-            "app": "/",
-            "about": "/about",
-            "api_docs": "/docs",
-            "health": "/api/health",
-        },
+        "links": links,
     }
 
 
@@ -719,6 +842,8 @@ def about_page() -> HTMLResponse:
     """Server-rendered informational overview readable without JavaScript."""
     ref_topo = build_sorint_msp_topology(protected_preset=False)
     ref_devices = [d for d in ref_topo.devices if d.device_type != "internet"]
+    docs_on = _docs_enabled()
+    docs_btn = '<a class="btn btn-secondary" href="/docs">Documentazione OpenAPI (/docs)</a>' if docs_on else ""
     vlan_rows = "\n".join(
         f"<tr><td>VLAN {v.vlan_id}</td><td>{v.name}</td><td>{v.zone}</td><td>{v.tenant_id}</td><td><code>{v.subnet}</code></td><td>{'Isolata' if v.isolated else 'Condivisa'}</td></tr>"
         for v in ref_topo.vlans
@@ -765,14 +890,14 @@ def about_page() -> HTMLResponse:
       <div>
         <span class="badge">SORINT.lab Reference Model</span>
         <span class="badge">MSP Multi-Tenant Simulation</span>
-        <span class="badge">Security-Hardened v2.0</span>
+        <span class="badge">Security-Hardened v2.1</span>
       </div>
       <h1>Enterprise Cyber Range — MSP Simulation Platform</h1>
       <p>Piattaforma interattiva per progettare topologie aziendali realistiche, simulare kill chain MITRE ATT&amp;CK con prerequisiti tecnici reali L2/L3/VLAN/Firewall e testare contromisure SOC/SOAR.</p>
       <div class="actions">
         <a class="btn btn-primary" href="/">Apri l'Applicazione Interattiva</a>
         <a class="btn btn-secondary" href="/api/public/overview">JSON Pubblico (/api/public/overview)</a>
-        <a class="btn btn-secondary" href="/docs">Documentazione OpenAPI (/docs)</a>
+        {docs_btn}
       </div>
     </header>
 
@@ -790,7 +915,7 @@ def about_page() -> HTMLResponse:
 
     <section>
       <h2>Modello di Riferimento MSP ({len(ref_devices)} Dispositivi, {len(ref_topo.vlans)} VLAN)</h2>
-      <p>La topologia di riferimento modella un Managed Services Provider con servizi condivisi, SOC centrale e due ambienti clienti separati (<code>tenant-alfa</code> e <code>tenant-beta</code>) per studiare la propagazione trasversale in assenza di segmentazione e l'efficacia delle difese.</p>
+      <p>La topologia di riferimento modella un Managed Services Provider con servizi condivisi, SOC centrale e due ambienti clienti separati (<code>tenant-alpha</code> e <code>tenant-beta</code>) per studiare la propagazione trasversale in assenza di segmentazione e l'efficacia delle difese.</p>
       <table>
         <thead><tr><th>VLAN</th><th>Nome</th><th>Zona</th><th>Tenant</th><th>Subnet</th><th>Stato Preset Base</th></tr></thead>
         <tbody>{vlan_rows}</tbody>
@@ -804,7 +929,7 @@ def about_page() -> HTMLResponse:
 
     <section>
       <h2>Architettura di Accesso e Isolamento Multi-Utente</h2>
-      <p>La piattaforma supporta sia <strong>Modalità Ospite</strong> immediata con workspace isolato lato server per browser (<code>X-Session-Id</code>), sia <strong>Account &amp; Cloud Sync</strong> autenticato tramite Bearer token persistito su PostgreSQL/SQLite. Ogni risposta applicativa applica header di sicurezza HTTP (CSP, X-Frame-Options, nosniff, HSTS) e rate limiting sugli endpoint sensibili.</p>
+      <p>La piattaforma supporta sia <strong>Modalità Ospite</strong> immediata con workspace isolato lato server per browser (<code>X-Session-Id</code>), sia <strong>Account &amp; Cloud Sync</strong> autenticato tramite Bearer token persistito su PostgreSQL/SQLite. I canali WebSocket usano ticket monouso opachi emessi via <code>POST /api/ws/ticket</code> (TTL 20s, zero JWT in URL), con pool di sessione separati per utenti autenticati e ospiti, header di sicurezza HTTP (CSP, X-Frame-Options, nosniff, HSTS) e rate limiting proxy-aware.</p>
     </section>
   </main>
 </body>
@@ -1175,8 +1300,10 @@ def get_simulation_runs(
 @app.post("/api/simulation/start-attack")
 async def start_attack(
     req: StartAttackRequest,
+    request: Request,
     ctx: SessionContext = Depends(get_session_ctx),
 ) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "sim_start", limit=25, window_seconds=60)
     rt = get_runtime()
     owner_id = ctx.current_owner_id
     await ctx.cancel_stream()
@@ -1209,8 +1336,10 @@ async def start_attack(
 @app.post("/api/simulation/start-chain")
 async def start_chain(
     req: StartChainRequest,
+    request: Request,
     ctx: SessionContext = Depends(get_session_ctx),
 ) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "sim_start", limit=25, window_seconds=60)
     rt = get_runtime()
     owner_id = ctx.current_owner_id
     await ctx.cancel_stream()
@@ -1246,7 +1375,8 @@ async def start_chain(
 
 
 @app.post("/api/simulation/step")
-async def step_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def step_simulation(request: Request, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
     rt = get_runtime()
     if ctx.engine.pending_steps and ctx.engine.status in ("idle", "paused", "running"):
         ctx.engine.status = "paused"
@@ -1276,7 +1406,8 @@ async def _play_ctx(rt: AppRuntime, ctx: SessionContext) -> Dict[str, Any]:
 
 
 @app.post("/api/simulation/play")
-async def play_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def play_simulation(request: Request, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
     return await _play_ctx(get_runtime(), ctx)
 
 
@@ -1289,7 +1420,8 @@ async def pause_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Di
 
 
 @app.post("/api/simulation/resume")
-async def resume_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def resume_simulation(request: Request, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
     return await _play_ctx(get_runtime(), ctx)
 
 
@@ -1483,31 +1615,51 @@ def quiz_progress(
 # RISK & IMPACT ANALYSIS
 # =============================================================================
 @app.get("/api/risk/report")
-def get_risk_report(seed: int = 42, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def get_risk_report(
+    request: Request,
+    seed: int = 42,
+    ctx: SessionContext = Depends(get_session_ctx),
+) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "risk_report", limit=25, window_seconds=60)
     report = ctx.engine.risk_engine.calculate_report(ctx.engine.simulation_id, seed=seed)
     return report.model_dump()
 
 
 # =============================================================================
-# WEBSOCKET LIVE SIMULATION STREAM
+# WEBSOCKET TICKET & LIVE SIMULATION STREAM
 # =============================================================================
+@app.post("/api/ws/ticket")
+def issue_websocket_ticket(
+    request: Request,
+    response: Response,
+    ctx: SessionContext = Depends(get_session_ctx),
+) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "ws_ticket", limit=30, window_seconds=60)
+    rt = get_runtime()
+    ticket = rt.issue_ws_ticket(ctx.key)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return {"ticket": ticket, "expires_in": rt.WS_TICKET_TTL_SECONDS}
+
+
 @app.websocket("/ws/simulation/{sim_id}")
 async def simulation_websocket(
     websocket: WebSocket,
     sim_id: str,
-    session_id: Optional[str] = Query(default=None),
+    ticket: Optional[str] = Query(default=None),
     token: Optional[str] = Query(default=None),
 ):
+    if token is not None or "token" in websocket.query_params:
+        await websocket.close(code=1008, reason="Parametro token in query string non consentito")
+        return
     rt = get_runtime()
-    user = rt.repo.get_user_by_token(token) if token else None
-    if user:
-        ws_key = f"user:{user['id']}"
-    else:
-        if _require_auth_enabled():
-            await websocket.close(code=1008, reason="Autenticazione richiesta")
-            return
-        sid = (session_id or "").strip()
-        ws_key = f"sess:{sid}" if (sid and _SESSION_ID_RE.match(sid)) else "default"
+    ws_key = rt.consume_ws_ticket(ticket)
+    if not ws_key:
+        await websocket.close(code=1008, reason="WebSocket ticket mancante, scaduto o già utilizzato")
+        return
+    if _require_auth_enabled() and not ws_key.startswith("user:"):
+        await websocket.close(code=1008, reason="Autenticazione richiesta")
+        return
     ctx = rt.get_session(ws_key)
     await ctx.ws_manager.connect(websocket)
     try:

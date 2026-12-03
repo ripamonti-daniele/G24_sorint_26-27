@@ -1,13 +1,33 @@
-import React, { useEffect } from 'react';
+import React, { Suspense, lazy, useEffect } from 'react';
 import { SidebarLayout } from './components/SidebarLayout';
-import { AcademyView } from './features/academy/AcademyView';
 import { AuthPage } from './features/auth/AuthPage';
-import { DashboardView } from './features/dashboard/DashboardView';
-import { NetworkLabView } from './features/network-lab/NetworkLabView';
-import { RiskAnalysisView } from './features/risk/RiskAnalysisView';
-import { SimulatorView } from './features/simulator/SimulatorView';
-import { SocDefenseView } from './features/soc/SocDefenseView';
 import { useCyberStore } from './store/useCyberStore';
+
+const DashboardView = lazy(() =>
+  import('./features/dashboard/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const NetworkLabView = lazy(() =>
+  import('./features/network-lab/NetworkLabView').then((m) => ({ default: m.NetworkLabView }))
+);
+const SimulatorView = lazy(() =>
+  import('./features/simulator/SimulatorView').then((m) => ({ default: m.SimulatorView }))
+);
+const SocDefenseView = lazy(() =>
+  import('./features/soc/SocDefenseView').then((m) => ({ default: m.SocDefenseView }))
+);
+const AcademyView = lazy(() =>
+  import('./features/academy/AcademyView').then((m) => ({ default: m.AcademyView }))
+);
+const RiskAnalysisView = lazy(() =>
+  import('./features/risk/RiskAnalysisView').then((m) => ({ default: m.RiskAnalysisView }))
+);
+
+const ViewLoader: React.FC = () => (
+  <div className="flex flex-col items-center justify-center h-full min-h-[240px] gap-3 text-sm text-cyan-400 font-mono bg-[#060b14]">
+    <div className="w-7 h-7 rounded-full border-2 border-cyan-500/30 border-t-cyan-400 animate-spin" />
+    <span>Caricamento modulo Enterprise Cyber Range...</span>
+  </div>
+);
 
 export function App() {
   const { activeTab, init, loading, authChecked, user, guestMode, simState } = useCyberStore();
@@ -35,14 +55,14 @@ export function App() {
           Sincronizzazione Topologia & Simulation Engine...
         </div>
       ) : (
-        <>
+        <Suspense fallback={<ViewLoader />}>
           {activeTab === 'dashboard' && <DashboardView />}
           {activeTab === 'network-lab' && <NetworkLabView />}
           {activeTab === 'simulator' && <SimulatorView />}
           {activeTab === 'soc' && <SocDefenseView />}
           {activeTab === 'academy' && <AcademyView />}
           {activeTab === 'risk' && <RiskAnalysisView />}
-        </>
+        </Suspense>
       )}
     </SidebarLayout>
   );

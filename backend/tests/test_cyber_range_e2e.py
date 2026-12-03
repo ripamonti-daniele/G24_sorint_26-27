@@ -405,7 +405,11 @@ def test_13_catalog_completeness_and_all_chains_and_websocket():
         assert dash["total_defenses"] == 16
         assert dash["network_segments"] == 10
 
-        with client.websocket_connect("/ws/simulation/active") as ws:
+        tk_res = client.post("/api/ws/ticket")
+        assert tk_res.status_code == 200
+        assert "no-store" in tk_res.headers.get("cache-control", "")
+        tk = tk_res.json()["ticket"]
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk}") as ws:
             msg = ws.receive_json()
             assert msg["type"] == "simulation_state"
             assert msg["data"]["topology"]["id"] == "sorint-msp-default"
@@ -578,11 +582,13 @@ def test_17_multi_session_isolation_and_require_auth(monkeypatch):
         assert state_b["status"] == "idle"
         assert state_b["topology"]["id"] == "sorint-msp-default"
 
-        # WebSocket session isolation check
-        with client.websocket_connect("/ws/simulation/active?session_id=guest_alpha_1111") as ws_a:
+        # WebSocket session isolation check using single-use tickets
+        tk_a = client.post("/api/ws/ticket", headers=hdr_a).json()["ticket"]
+        tk_b = client.post("/api/ws/ticket", headers=hdr_b).json()["ticket"]
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk_a}") as ws_a:
             msg_a = ws_a.receive_json()
             assert msg_a["data"]["topology"]["id"] == "sorint-msp-protected"
-        with client.websocket_connect("/ws/simulation/active?session_id=guest_beta_2222") as ws_b:
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk_b}") as ws_b:
             msg_b = ws_b.receive_json()
             assert msg_b["data"]["topology"]["id"] == "sorint-msp-default"
             assert msg_b["data"]["tick"] == 0
@@ -605,20 +611,216 @@ def test_17_multi_session_isolation_and_require_auth(monkeypatch):
         assert client.get("/api/health").status_code == 200
         assert client.get("/about").status_code == 200
 
-        # Operational routes reject unauthenticated guests with 401
+        # Operational routes & WS ticket reject unauthenticated guests with 401
         assert client.get("/api/dashboard/summary", headers=hdr_b).status_code == 401
         assert client.get("/api/topologies", headers=hdr_b).status_code == 401
+        assert client.post("/api/ws/ticket", headers=hdr_b).status_code == 401
         assert client.post(
             "/api/simulation/start-attack",
             json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
             headers=hdr_b,
         ).status_code == 401
 
-        # Authenticated user passes REQUIRE_AUTH cleanly on REST & WS
+        # Authenticated user passes REQUIRE_AUTH cleanly on REST & ticketed WS (and ?token= is rejected)
         assert client.get("/api/dashboard/summary", headers=hdr_alice).status_code == 200
         with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect("/ws/simulation/active?session_id=guest_beta_2222") as ws_denied:
+            with client.websocket_connect(f"/ws/simulation/active?token={tok_alice}") as ws_denied:
                 ws_denied.receive_json()
-        with client.websocket_connect(f"/ws/simulation/active?token={tok_alice}") as ws_alice:
+        tk_alice_res = client.post("/api/ws/ticket", headers=hdr_alice)
+        assert tk_alice_res.status_code == 200
+        tk_alice = tk_alice_res.json()["ticket"]
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk_alice}") as ws_alice:
             msg_alice = ws_alice.receive_json()
             assert msg_alice["type"] == "simulation_state"
+
+
+def test_18_ws_ticket_single_use_expiry_and_query_token_rejection():
+    """Verify /api/ws/ticket single-use semantics, TTL expiration, ?token= rejection, and rate limit."""
+    from starlette.websockets import WebSocketDisconnect
+
+    with TestClient(api_main.app) as client:
+        hdr = {"X-Session-Id": "guest_ws_ticket_01"}
+        res1 = client.post("/api/ws/ticket", headers=hdr)
+        assert res1.status_code == 200
+        assert "no-store" in res1.headers.get("cache-control", "")
+        data1 = res1.json()
+        assert data1["expires_in"] == 20
+        tk1 = data1["ticket"]
+
+        # 1. First WS connection consumes the ticket
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk1}") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "simulation_state"
+
+        # 2. Second attempt with the exact same ticket MUST be rejected (single-use)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/ws/simulation/active?ticket={tk1}") as ws_reused:
+                ws_reused.receive_json()
+
+        # 3. Missing ticket rejected
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/simulation/active") as ws_missing:
+                ws_missing.receive_json()
+
+        # 4. Expired ticket rejected
+        tk2 = client.post("/api/ws/ticket", headers=hdr).json()["ticket"]
+        skey, exp = api_main.runtime.ws_tickets[tk2]
+        api_main.runtime.ws_tickets[tk2] = (skey, exp - 60.0)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/ws/simulation/active?ticket={tk2}") as ws_expired:
+                ws_expired.receive_json()
+        assert tk2 not in api_main.runtime.ws_tickets
+
+        # 5. Any ?token= query param is rejected even alongside a valid ticket
+        tk3 = client.post("/api/ws/ticket", headers=hdr).json()["ticket"]
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/ws/simulation/active?ticket={tk3}&token=jwt_leak") as ws_tok:
+                ws_tok.receive_json()
+
+        # 6. Dedicated rate limit on /api/ws/ticket (30/60s -> 3 issued above + 27 more = 30, 31st -> 429)
+        for _ in range(27):
+            assert client.post("/api/ws/ticket", headers=hdr).status_code == 200
+        limited = client.post("/api/ws/ticket", headers=hdr)
+        assert limited.status_code == 429
+        assert int(limited.headers.get("retry-after", "0")) >= 1
+
+
+def test_19_session_eviction_isolation_and_guest_creation_limit(monkeypatch):
+    """Verify separate auth/guest session pools, strict X-Session-Id format, zero public allocation, and guest creation limit."""
+    with TestClient(api_main.app) as client:
+        # 1. Public endpoints MUST NOT allocate sessions
+        before_guest = len(api_main.runtime.guest_sessions)
+        before_auth = len(api_main.runtime.auth_sessions)
+        for path in ("/about", "/api/public/overview", "/api/health"):
+            assert client.get(path, headers={"X-Session-Id": "public_probe_9999"}).status_code == 200
+        assert len(api_main.runtime.guest_sessions) == before_guest
+        assert len(api_main.runtime.auth_sessions) == before_auth
+
+        # 2. Invalid X-Session-Id formats rejected with 400
+        for bad_sid in ("short", "../etc/passwd", "bad space id", "a" * 80):
+            r = client.get("/api/simulation/state", headers={"X-Session-Id": bad_sid})
+            assert r.status_code == 400
+
+        # 3. Authenticated user session created & loaded with protected preset
+        reg = client.post("/api/auth/register", json={
+            "username": "alice_pool",
+            "email": "alice_pool@sorintlab.example",
+            "password": "password123",
+        })
+        assert reg.status_code == 200
+        alice_id = reg.json()["user"]["id"]
+        hdr_alice = {"Authorization": f"Bearer {reg.json()['token']}"}
+        assert client.post("/api/topologies/preset/protected", headers=hdr_alice).status_code == 200
+        assert f"user:{alice_id}" in api_main.runtime.auth_sessions
+
+        # 4. Guest new-session creation rate limit (10 new/min from same IP), existing guest remains unaffected
+        for idx in range(10):
+            r = client.get("/api/simulation/state", headers={"X-Session-Id": f"guest_rate_{idx:04d}"})
+            assert r.status_code == 200
+        blocked = client.get("/api/simulation/state", headers={"X-Session-Id": "guest_rate_0099"})
+        assert blocked.status_code == 429
+        assert int(blocked.headers.get("retry-after", "0")) >= 1
+        # Existing session is NOT impacted by new-session creation limit
+        assert client.get("/api/simulation/state", headers={"X-Session-Id": "guest_rate_0000"}).status_code == 200
+
+        # 5. Flood guest pool beyond MAX_GUEST_SESSIONS (80) from distinct proxy IPs -> never evicts auth_sessions or default
+        monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
+        for idx in range(90):
+            r = client.get(
+                "/api/simulation/state",
+                headers={
+                    "X-Session-Id": f"guest_flood_{idx:04d}",
+                    "X-Forwarded-For": f"198.51.{(idx // 250) + 1}.{(idx % 250) + 1}",
+                },
+            )
+            assert r.status_code == 200
+
+        assert len(api_main.runtime.guest_sessions) <= api_main.runtime.MAX_GUEST_SESSIONS
+        assert "default" in api_main.runtime.guest_sessions
+        assert f"user:{alice_id}" in api_main.runtime.auth_sessions
+        assert (
+            client.get("/api/topologies/active", headers=hdr_alice).json()["topology"]["id"]
+            == "sorint-msp-protected"
+        )
+
+
+def test_20_proxy_aware_rate_limit_and_heavy_endpoints(monkeypatch):
+    """Verify TRUSTED_PROXY_HOPS resists XFF left-spoofing and limits CPU-intensive simulation/risk routes."""
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
+    with TestClient(api_main.app) as client:
+        # 1. Spoofing leftmost X-Forwarded-For IP cannot bypass limit on real rightmost client hop 203.0.113.10
+        for i in range(12):
+            r = client.post(
+                "/api/auth/login",
+                json={"identifier": "nobody", "password": "wrongpassword"},
+                headers={"X-Forwarded-For": f"1.2.3.{i + 1}, 203.0.113.10"},
+            )
+            assert r.status_code == 401
+        spoof_blocked = client.post(
+            "/api/auth/login",
+            json={"identifier": "nobody", "password": "wrongpassword"},
+            headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.10"},
+        )
+        assert spoof_blocked.status_code == 429
+
+        # Different genuine client IP is unaffected
+        other_ip = client.post(
+            "/api/auth/login",
+            json={"identifier": "nobody", "password": "wrongpassword"},
+            headers={"X-Forwarded-For": "1.2.3.4, 198.51.100.77"},
+        )
+        assert other_ip.status_code == 401
+
+        # 2. CPU-intensive routes rate limits (/api/risk/report and /api/simulation/start-attack)
+        heavy_hdr = {"X-Forwarded-For": "198.51.100.200"}
+        for _ in range(25):
+            assert client.get("/api/risk/report", headers=heavy_hdr).status_code == 200
+        assert client.get("/api/risk/report", headers=heavy_hdr).status_code == 429
+
+        for _ in range(25):
+            r = client.post(
+                "/api/simulation/start-attack",
+                json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+                headers=heavy_hdr,
+            )
+            assert r.status_code == 200
+        assert client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=heavy_hdr,
+        ).status_code == 429
+
+
+def test_21_enable_docs_toggle_and_about_consistency(monkeypatch):
+    """Verify ENABLE_DOCS controls /docs, /redoc, /openapi.json, /api/public/overview, and /about copy consistency."""
+    with TestClient(api_main.app) as client:
+        # 1. Default state (REQUIRE_AUTH=false -> docs enabled)
+        assert client.get("/docs").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+        pub_on = client.get("/api/public/overview").json()
+        assert pub_on["docs_enabled"] is True
+        about_on = client.get("/about").text
+        assert 'href="/docs"' in about_on
+        assert "tenant-alfa" not in about_on
+        assert "tenant-alpha" in about_on
+        assert "36 Dispositivi" in about_on
+
+        # 2. Explicit ENABLE_DOCS=false hides OpenAPI routes & link from /about
+        monkeypatch.setenv("ENABLE_DOCS", "false")
+        assert client.get("/docs").status_code == 404
+        assert client.get("/redoc").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+        pub_off = client.get("/api/public/overview").json()
+        assert pub_off["docs_enabled"] is False
+        assert "api_docs" not in pub_off["links"]
+        assert 'href="/docs"' not in client.get("/about").text
+
+        # 3. REQUIRE_AUTH=true smart default disables docs unless ENABLE_DOCS=true
+        monkeypatch.delenv("ENABLE_DOCS", raising=False)
+        monkeypatch.setenv("REQUIRE_AUTH", "true")
+        assert client.get("/docs").status_code == 404
+        assert client.get("/api/public/overview").json()["docs_enabled"] is False
+
+        monkeypatch.setenv("ENABLE_DOCS", "true")
+        assert client.get("/docs").status_code == 200
+        assert client.get("/api/public/overview").json()["docs_enabled"] is True

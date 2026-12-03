@@ -70,39 +70,76 @@ interface CyberStore {
 
 let socketInstance: WebSocket | null = null;
 let reconnectTimer: number | null = null;
+let wsReconnectAttempt = 0;
+let wsConnectEpoch = 0;
+let wsConnecting = false;
 
-function connectSimulationWs(
+async function connectSimulationWs(
   force: boolean,
   onState: (state: SimulationState) => void,
   onStatusChange: (connected: boolean) => void
-): void {
+): Promise<void> {
   if (reconnectTimer !== null) {
     window.clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  if (force && socketInstance) {
-    socketInstance.onopen = null;
-    socketInstance.onclose = null;
-    socketInstance.onerror = null;
-    socketInstance.onmessage = null;
-    try {
-      socketInstance.close();
-    } catch {
-      // ignore close errors
+  if (force) {
+    wsConnectEpoch += 1;
+    wsReconnectAttempt = 0;
+    wsConnecting = false;
+    if (socketInstance) {
+      socketInstance.onopen = null;
+      socketInstance.onclose = null;
+      socketInstance.onerror = null;
+      socketInstance.onmessage = null;
+      try {
+        socketInstance.close();
+      } catch {
+        // ignore close errors
+      }
+      socketInstance = null;
     }
-    socketInstance = null;
+  } else {
+    if (wsConnecting) return;
+    if (socketInstance && socketInstance.readyState <= WebSocket.OPEN) return;
   }
-  if (socketInstance && socketInstance.readyState <= WebSocket.OPEN) return;
 
-  socketInstance = createSimulationSocket(onState, (connected) => {
-    onStatusChange(connected);
-    if (!connected && reconnectTimer === null) {
+  const myEpoch = wsConnectEpoch;
+  wsConnecting = true;
+  try {
+    const { ticket } = await api.getWsTicket();
+    if (myEpoch !== wsConnectEpoch) return;
+    const ws = createSimulationSocket(ticket, onState, (connected) => {
+      if (myEpoch !== wsConnectEpoch) return;
+      onStatusChange(connected);
+      if (connected) {
+        wsReconnectAttempt = 0;
+      } else if (reconnectTimer === null) {
+        const delay = Math.min(30000, 1500 * Math.pow(2, wsReconnectAttempt));
+        wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 5);
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          void connectSimulationWs(false, onState, onStatusChange);
+        }, delay);
+      }
+    });
+    socketInstance = ws;
+  } catch {
+    if (myEpoch !== wsConnectEpoch) return;
+    onStatusChange(false);
+    if (reconnectTimer === null) {
+      const delay = Math.min(30000, 2000 * Math.pow(2, wsReconnectAttempt));
+      wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 5);
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
-        connectSimulationWs(false, onState, onStatusChange);
-      }, 3000);
+        void connectSimulationWs(false, onState, onStatusChange);
+      }, delay);
     }
-  });
+  } finally {
+    if (myEpoch === wsConnectEpoch) {
+      wsConnecting = false;
+    }
+  }
 }
 
 export const useCyberStore = create<CyberStore>((set, get) => ({
@@ -165,7 +202,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
         get().refreshChains(),
         get().refreshTopologies(),
       ]);
-      connectSimulationWs(
+      void connectSimulationWs(
         true,
         (state) => get().applySimState(state),
         (connected) => set({ wsConnected: connected })
@@ -195,7 +232,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
         get().refreshChains(),
         get().refreshTopologies(),
       ]);
-      connectSimulationWs(
+      void connectSimulationWs(
         true,
         (state) => get().applySimState(state),
         (connected) => set({ wsConnected: connected })
@@ -223,7 +260,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       lastSyncedAt: null,
       toast: 'Disconnesso. Accedi per sincronizzare il tuo workspace.',
     });
-    connectSimulationWs(
+    void connectSimulationWs(
       true,
       (state) => get().applySimState(state),
       (connected) => set({ wsConnected: connected })
@@ -233,6 +270,11 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   enterGuestMode: () => {
     set({ guestMode: true });
+    void connectSimulationWs(
+      false,
+      (state) => get().applySimState(state),
+      (connected) => set({ wsConnected: connected })
+    );
   },
 
   openAuthScreen: () => {
@@ -317,7 +359,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       });
     }
 
-    connectSimulationWs(
+    void connectSimulationWs(
       false,
       (state) => get().applySimState(state),
       (connected) => set({ wsConnected: connected })
