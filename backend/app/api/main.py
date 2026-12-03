@@ -42,7 +42,7 @@ from app.engines.classroom_engine import (
 )
 from app.engines.defense_engine import DefenseEngine, default_defenses
 from app.engines.network_engine import NetworkEngine
-from app.engines.simulation_engine import SimulationEngine
+from app.engines.simulation_engine import SimulationEngine, sanitize_baseline_topology
 from app.models.device_catalog import DEVICE_CATALOG
 from app.models.schemas import (
     AttackChain,
@@ -399,6 +399,7 @@ class SessionContext:
         self.engine = SimulationEngine(topology)
         self.ws_manager = ConnectionManager()
         self.stream_task: Optional[asyncio.Task] = None
+        self.lock: asyncio.Lock = asyncio.Lock()
         self.current_owner_id: Optional[str] = owner_id
         self.last_accessed: float = time.monotonic()
 
@@ -406,7 +407,12 @@ class SessionContext:
         self.last_accessed = time.monotonic()
 
     async def broadcast_state(self) -> None:
-        await self.ws_manager.broadcast({"type": "simulation_state", "data": self.engine.get_state()})
+        state = self.engine.get_state()
+        await self.ws_manager.broadcast({
+            "type": "simulation_state",
+            "state_epoch": state.get("state_epoch", 1),
+            "data": state,
+        })
 
     async def cancel_stream(self) -> None:
         if self.stream_task and not self.stream_task.done():
@@ -436,6 +442,10 @@ class ActiveContext:
     @property
     def engine(self) -> SimulationEngine:
         return self.room.engine if self.room else self.caller_ctx.engine
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        return self.room.lock if self.room else self.caller_ctx.lock
 
     @property
     def owner_id(self) -> Optional[str]:
@@ -667,19 +677,39 @@ class AppRuntime:
         else:
             await scope.caller_ctx.cancel_stream()
 
+    async def _reset_scope_locked(self, scope: ActiveContext) -> Dict[str, Any]:
+        """Must be called while holding scope.lock."""
+        await self.cancel_scope_stream(scope)
+        if scope.room:
+            scope.room.reset_round()
+        else:
+            scope.caller_ctx.engine.reset()
+        await self.broadcast_scope(scope)
+        return self.serialize_state_for_caller(scope.caller_key)
+
     async def broadcast_for_caller(self, caller_key: str) -> None:
         room, _ = self.classroom.get_caller_room(caller_key)
         if room:
             await self.broadcast_room(room)
         else:
             ctx = self.get_session(caller_key)
-            await ctx.ws_manager.broadcast({"type": "simulation_state", "data": self.serialize_state_for_caller(caller_key)})
+            payload = self.serialize_state_for_caller(caller_key)
+            await ctx.ws_manager.broadcast({
+                "type": "simulation_state",
+                "state_epoch": payload.get("state_epoch", 1),
+                "data": payload,
+            })
 
     async def broadcast_scope(self, scope: ActiveContext) -> None:
         if scope.room:
             await self.broadcast_room(scope.room)
         else:
-            await scope.caller_ctx.ws_manager.broadcast({"type": "simulation_state", "data": self.serialize_state_for_caller(scope.caller_key)})
+            payload = self.serialize_state_for_caller(scope.caller_key)
+            await scope.caller_ctx.ws_manager.broadcast({
+                "type": "simulation_state",
+                "state_epoch": payload.get("state_epoch", 1),
+                "data": payload,
+            })
 
     async def broadcast_room(self, room: ClassroomRoom) -> None:
         keys = [room.instructor_session_key] + list(room.trainees.keys())
@@ -687,7 +717,11 @@ class AppRuntime:
             ctx = self.auth_sessions.get(k) or self.guest_sessions.get(k)
             if ctx and ctx.ws_manager.clients:
                 payload = self.serialize_state_for_caller(k)
-                await ctx.ws_manager.broadcast({"type": "simulation_state", "data": payload})
+                await ctx.ws_manager.broadcast({
+                    "type": "simulation_state",
+                    "state_epoch": payload.get("state_epoch", 1),
+                    "data": payload,
+                })
 
     async def broadcast_state(self) -> None:
         await self.broadcast_for_caller("default")
@@ -698,42 +732,64 @@ class AppRuntime:
         for rc in list(self.room_stream_tasks.keys()):
             await self.cancel_room_stream(rc)
 
-    async def run_stream_loop(self, ctx: SessionContext, scenario_name: str) -> None:
+    async def run_stream_loop(self, ctx: SessionContext, scenario_name: str, expected_epoch: int) -> None:
         try:
-            while ctx.engine.status == "running" and ctx.engine.pending_steps:
-                ctx.engine.step()
-                await self.broadcast_for_caller(ctx.key)
-                if not ctx.engine.pending_steps or ctx.engine.status != "running":
-                    break
-                delay = max(0.2, 0.9 / max(0.25, ctx.engine.speed))
+            while True:
+                async with ctx.lock:
+                    if (
+                        ctx.engine.state_epoch != expected_epoch
+                        or ctx.engine.status != "running"
+                        or not ctx.engine.pending_steps
+                    ):
+                        break
+                    ctx.engine.step()
+                    if ctx.engine.state_epoch != expected_epoch:
+                        break
+                    await self.broadcast_for_caller(ctx.key)
+                    if not ctx.engine.pending_steps or ctx.engine.status != "running":
+                        break
+                    delay = max(0.2, 0.9 / max(0.25, ctx.engine.speed))
                 await asyncio.sleep(delay)
-            self.persist_if_completed(ctx, scenario_name)
-            await self.broadcast_for_caller(ctx.key)
+            async with ctx.lock:
+                if ctx.engine.state_epoch == expected_epoch:
+                    self.persist_if_completed(ctx, scenario_name)
+                    await self.broadcast_for_caller(ctx.key)
         except asyncio.CancelledError:
             pass
 
-    async def run_room_stream_loop(self, room: ClassroomRoom, scenario_name: str) -> None:
+    async def run_room_stream_loop(self, room: ClassroomRoom, scenario_name: str, expected_epoch: int) -> None:
         try:
-            while room.engine.status == "running" and room.engine.pending_steps:
-                room.engine.step()
-                await self.broadcast_room(room)
-                if not room.engine.pending_steps or room.engine.status != "running":
-                    break
-                delay = max(0.2, 0.9 / max(0.25, room.engine.speed))
+            while True:
+                async with room.lock:
+                    if (
+                        room.engine.state_epoch != expected_epoch
+                        or room.engine.status != "running"
+                        or not room.engine.pending_steps
+                    ):
+                        break
+                    room.engine.step()
+                    if room.engine.state_epoch != expected_epoch:
+                        break
+                    await self.broadcast_room(room)
+                    if not room.engine.pending_steps or room.engine.status != "running":
+                        break
+                    delay = max(0.2, 0.9 / max(0.25, room.engine.speed))
                 await asyncio.sleep(delay)
-            if room.engine.status == "completed":
-                inst_ctx = self.auth_sessions.get(room.instructor_session_key) or self.guest_sessions.get(room.instructor_session_key)
-                owner_id = inst_ctx.current_owner_id if inst_ctx else None
-                state = room.engine.get_state()
-                self.repo.save_simulation_run(
-                    sim_id=state["simulation_id"],
-                    topology_id=room.engine.topology.id,
-                    scenario_name=scenario_name,
-                    risk_report=state["risk_report"],
-                    full_state=state,
-                    owner_id=owner_id,
-                )
-            await self.broadcast_room(room)
+            async with room.lock:
+                if room.engine.state_epoch == expected_epoch:
+                    if room.engine.status == "completed":
+                        inst_ctx = self.auth_sessions.get(room.instructor_session_key) or self.guest_sessions.get(room.instructor_session_key)
+                        owner_id = inst_ctx.current_owner_id if inst_ctx else None
+                        state = room.engine.get_state()
+                        self.repo.save_simulation_run(
+                            sim_id=state["simulation_id"],
+                            topology_id=room.engine.topology.id,
+                            scenario_name=scenario_name,
+                            risk_report=state["risk_report"],
+                            full_state=state,
+                            owner_id=owner_id,
+                        )
+                    await self.broadcast_room(room)
         except asyncio.CancelledError:
             pass
 
@@ -776,10 +832,10 @@ def get_active_scope(ctx: SessionContext = Depends(get_session_ctx)) -> ActiveCo
 
 
 def require_instructor_or_solo(scope: ActiveContext = Depends(get_active_scope)) -> ActiveContext:
-    if scope.is_blind_trainee:
+    if scope.role == "trainee":
         raise HTTPException(
             status_code=403,
-            detail="Azione non consentita in modalità Blind SOC (Trainee): riservata all'Instructor.",
+            detail="Azione riservata all'Instructor (non consentita al ruolo Trainee).",
         )
     return scope
 
@@ -956,16 +1012,17 @@ async def restore_sync_state(user: Dict[str, Any] = Depends(require_user)) -> Di
             "state": ctx.engine.get_state(),
             "last_synced_at": None,
         }
-    await ctx.cancel_stream()
-    ctx.current_owner_id = user["id"]
-    ctx.engine.load_topology(ws["topology"])
-    await rt.broadcast_for_caller(ctx.key)
-    return {
-        "restored": True,
-        "active_tab": ws["active_tab"],
-        "last_synced_at": ws["updated_at"],
-        "state": ctx.engine.get_state(),
-    }
+    async with ctx.lock:
+        await ctx.cancel_stream()
+        ctx.current_owner_id = user["id"]
+        ctx.engine.load_topology(ws["topology"])
+        await rt.broadcast_for_caller(ctx.key)
+        return {
+            "restored": True,
+            "active_tab": ws["active_tab"],
+            "last_synced_at": ws["updated_at"],
+            "state": rt.serialize_state_for_caller(ctx.key),
+        }
 
 
 # =============================================================================
@@ -1233,13 +1290,16 @@ async def create_classroom(
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "classroom_create", limit=10, window_seconds=60)
     rt = get_runtime()
-    room = rt.classroom.create_room(
-        caller_key=scope.caller_key,
-        topology=scope.caller_ctx.engine.topology,
-        noise_level=scope.caller_ctx.engine.soc_engine.noise_level,
-        noise_seed=scope.caller_ctx.engine.soc_engine.noise_seed,
-        display_name=req.display_name,
-    )
+    async with scope.caller_ctx.lock:
+        await scope.caller_ctx.cancel_stream()
+        room = rt.classroom.create_room(
+            caller_key=scope.caller_key,
+            topology=scope.caller_ctx.engine.initial_topology,
+            noise_level=scope.caller_ctx.engine.soc_engine.noise_level,
+            noise_seed=scope.caller_ctx.engine.soc_engine.noise_seed,
+            display_name=req.display_name,
+            min_epoch=scope.caller_ctx.engine.state_epoch,
+        )
     response.headers["Cache-Control"] = "no-store"
     await rt.broadcast_room(room)
     return {
@@ -1293,6 +1353,7 @@ async def leave_classroom(
     rt = get_runtime()
     old_room = scope.room
     old_role = scope.role
+    old_epoch = old_room.engine.state_epoch if old_room else 0
     member_keys = (
         [old_room.instructor_session_key] + list(old_room.trainees.keys())
         if old_room
@@ -1301,6 +1362,8 @@ async def leave_classroom(
     if old_room and old_role == "instructor":
         await rt.cancel_room_stream(old_room.room_code)
     rt.classroom.leave_room(scope.caller_key)
+    async with scope.caller_ctx.lock:
+        scope.caller_ctx.engine.state_epoch = max(scope.caller_ctx.engine.state_epoch + 1, old_epoch + 1)
     response.headers["Cache-Control"] = "no-store"
 
     if old_room:
@@ -1339,24 +1402,26 @@ async def reveal_classroom(
     if not authorized:
         raise HTTPException(status_code=403, detail="Solo l'Instructor può terminare e rivelare il Debriefing")
 
-    await rt.cancel_room_stream(room.room_code)
-    room.revealed = True
-    scorecard = compute_scorecard(room.engine)
-    room.engine._emit(
-        "summary",
-        Severity.LOW,
-        f"DEBRIEFING AVVIATO dall'Instructor: scenario reale sbloccato (Punteggio SOC {scorecard.score}/100 — {scorecard.grade}).",
-        details={"scorecard": scorecard.model_dump()},
-    )
-    response.headers["Cache-Control"] = "no-store"
-    await rt.broadcast_room(room)
-    return {
-        "ok": True,
-        "room_code": room.room_code,
-        "revealed": True,
-        "scorecard": scorecard.model_dump(),
-        "state": rt.serialize_state_for_caller(scope.caller_key),
-    }
+    async with room.lock:
+        await rt.cancel_room_stream(room.room_code)
+        room.revealed = True
+        room.engine.state_epoch += 1
+        scorecard = compute_scorecard(room.engine)
+        room.engine._emit(
+            "summary",
+            Severity.LOW,
+            f"DEBRIEFING AVVIATO dall'Instructor: scenario reale sbloccato (Punteggio SOC {scorecard.score}/100 — {scorecard.grade}).",
+            details={"scorecard": scorecard.model_dump()},
+        )
+        response.headers["Cache-Control"] = "no-store"
+        await rt.broadcast_room(room)
+        return {
+            "ok": True,
+            "room_code": room.room_code,
+            "revealed": True,
+            "scorecard": scorecard.model_dump(),
+            "state": rt.serialize_state_for_caller(scope.caller_key),
+        }
 
 
 @app.get("/api/classroom/status")
@@ -1461,13 +1526,18 @@ async def save_topology(
         topology.id = f"topo-{uuid.uuid4().hex[:8]}"
     if not topology.defenses:
         topology.defenses = default_defenses(protected_preset=False)
-    saved = rt.repo.save_topology(topology, owner_id=owner_id)
+    clean_topo = sanitize_baseline_topology(topology)
+    saved = rt.repo.save_topology(clean_topo, owner_id=owner_id)
     if owner_id:
         rt.repo.save_user_workspace(owner_id, "network-lab", saved)
     if activate:
-        await rt.cancel_scope_stream(scope)
-        scope.engine.load_topology(saved)
-        await rt.broadcast_scope(scope)
+        async with scope.lock:
+            await rt.cancel_scope_stream(scope)
+            scope.engine.load_topology(saved)
+            if scope.room:
+                scope.room.revealed = False
+                scope.room.blind_active = True
+            await rt.broadcast_scope(scope)
     return {"ok": True, "topology": saved.model_dump()}
 
 
@@ -1476,16 +1546,22 @@ async def update_active_topology(
     topology: Topology,
     scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
-    """Live update from Network Lab editor without necessarily resetting simulation ID."""
+    """Live update from Network Lab editor preserving clean sanitized baseline."""
     rt = get_runtime()
-    await rt.cancel_scope_stream(scope)
-    if not topology.defenses:
-        topology.defenses = copy.deepcopy(scope.engine.topology.defenses)
-    scope.engine.load_topology(topology)
-    if scope.owner_id:
-        rt.repo.save_user_workspace(scope.owner_id, "network-lab", scope.engine.topology)
-    await rt.broadcast_scope(scope)
-    return {"ok": True, "topology": scope.engine.topology.model_dump()}
+    async with scope.lock:
+        prev_topo_id = scope.engine.topology.id
+        await rt.cancel_scope_stream(scope)
+        if not topology.defenses:
+            topology.defenses = copy.deepcopy(scope.engine.topology.defenses)
+        scope.engine.update_structural_topology(topology)
+        if scope.room and topology.id != prev_topo_id:
+            scope.room.revealed = False
+            scope.room.blind_active = True
+        if scope.owner_id:
+            rt.repo.save_user_workspace(scope.owner_id, "network-lab", scope.engine.initial_topology)
+        await rt.broadcast_scope(scope)
+        state = rt.serialize_state_for_caller(scope.caller_key)
+        return {"ok": True, "topology": state["topology"], "state": state}
 
 
 @app.post("/api/topologies/load/{topology_id}")
@@ -1494,11 +1570,15 @@ async def load_topology(topology_id: str, scope: ActiveContext = Depends(require
     topo = rt.repo.load_topology(topology_id)
     if not topo:
         raise HTTPException(status_code=404, detail=f"Topologia '{topology_id}' non trovata")
-    await rt.cancel_scope_stream(scope)
-    scope.engine.load_topology(topo)
-    await rt.broadcast_scope(scope)
-    state = rt.serialize_state_for_caller(scope.caller_key)
-    return {"ok": True, "topology": state["topology"], "state": state}
+    async with scope.lock:
+        await rt.cancel_scope_stream(scope)
+        scope.engine.load_topology(topo)
+        if scope.room:
+            scope.room.revealed = False
+            scope.room.blind_active = True
+        await rt.broadcast_scope(scope)
+        state = rt.serialize_state_for_caller(scope.caller_key)
+        return {"ok": True, "topology": state["topology"], "state": state}
 
 
 @app.post("/api/topologies/preset/{preset_name}")
@@ -1507,11 +1587,15 @@ async def load_preset(preset_name: str, scope: ActiveContext = Depends(require_i
         raise HTTPException(status_code=400, detail="Preset valido: 'default' o 'protected'")
     rt = get_runtime()
     topo = build_sorint_msp_topology(protected_preset=(preset_name == "protected"))
-    await rt.cancel_scope_stream(scope)
-    scope.engine.load_topology(topo)
-    await rt.broadcast_scope(scope)
-    state = rt.serialize_state_for_caller(scope.caller_key)
-    return {"ok": True, "topology": state["topology"], "state": state}
+    async with scope.lock:
+        await rt.cancel_scope_stream(scope)
+        scope.engine.load_topology(topo)
+        if scope.room:
+            scope.room.revealed = False
+            scope.room.blind_active = True
+        await rt.broadcast_scope(scope)
+        state = rt.serialize_state_for_caller(scope.caller_key)
+        return {"ok": True, "topology": state["topology"], "state": state}
 
 
 @app.post("/api/topologies/{topology_id}/duplicate")
@@ -1581,29 +1665,31 @@ async def update_defense(
     scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    updated = None
-    for topo in (scope.engine.topology, scope.engine.initial_topology):
-        for df in topo.defenses:
-            if df.id == defense_id:
-                if req.enabled is not None:
-                    df.enabled = req.enabled
-                if req.level is not None:
-                    df.level = req.level
-                updated = df
-        if defense_id == "network_segmentation" and req.enabled is not None:
-            for v in topo.vlans:
-                if v.vlan_id in (100, 200):
-                    v.isolated = req.enabled
-            for dev in topo.devices:
-                for rule in dev.firewall_rules:
-                    if rule.id in ("FW-06", "FW-07"):
-                        rule.action = "deny" if req.enabled else "allow"
-    if not updated:
-        raise HTTPException(status_code=404, detail=f"Difesa '{defense_id}' non trovata")
-    scope.engine.network_engine.refresh()
-    scope.engine.defense_engine = DefenseEngine(scope.engine.topology)
-    await rt.broadcast_scope(scope)
-    return {"ok": True, "defense": updated.model_dump(), "defenses": [d.model_dump() for d in scope.engine.topology.defenses]}
+    async with scope.lock:
+        updated = None
+        for topo in (scope.engine.topology, scope.engine.initial_topology):
+            for df in topo.defenses:
+                if df.id == defense_id:
+                    if req.enabled is not None:
+                        df.enabled = req.enabled
+                    if req.level is not None:
+                        df.level = req.level
+                    updated = df
+            if defense_id == "network_segmentation" and req.enabled is not None:
+                for v in topo.vlans:
+                    if v.vlan_id in (100, 200):
+                        v.isolated = req.enabled
+                for dev in topo.devices:
+                    for rule in dev.firewall_rules:
+                        if rule.id in ("FW-06", "FW-07"):
+                            rule.action = "deny" if req.enabled else "allow"
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Difesa '{defense_id}' non trovata")
+        scope.engine.network_engine.refresh()
+        scope.engine.defense_engine = DefenseEngine(scope.engine.topology)
+        scope.engine.state_epoch += 1
+        await rt.broadcast_scope(scope)
+        return {"ok": True, "defense": updated.model_dump(), "defenses": [d.model_dump() for d in scope.engine.topology.defenses]}
 
 
 @app.post("/api/defenses/apply-preset")
@@ -1613,28 +1699,30 @@ async def apply_defense_preset(
 ) -> Dict[str, Any]:
     rt = get_runtime()
     hardened = (req.mode == "hardened")
-    for topo in (scope.engine.topology, scope.engine.initial_topology):
-        topo.defenses = default_defenses(protected_preset=hardened)
-        for v in topo.vlans:
-            if v.vlan_id in (100, 200):
-                v.isolated = hardened
-        for dev in topo.devices:
-            dev.protections.edr = hardened or dev.device_type in ("siem_server", "edr_server")
-            dev.protections.mfa = hardened or dev.device_type in ("siem_server", "edr_server")
-            dev.protections.pam_enforced = hardened or dev.device_type in ("siem_server", "edr_server", "immutable_backup")
-            dev.protections.waf_enabled = hardened
-            dev.protections.ips_enabled = hardened
-            dev.protections.dns_security = hardened
-            dev.protections.zero_trust_agent = hardened
-            dev.protections.immutable_backup = hardened or dev.device_type == "immutable_backup"
-            dev.protections.patched = hardened or dev.device_type in ("siem_server", "edr_server")
-            for rule in dev.firewall_rules:
-                if rule.id in ("FW-06", "FW-07"):
-                    rule.action = "deny" if hardened else "allow"
-    scope.engine.network_engine.refresh()
-    scope.engine.defense_engine = DefenseEngine(scope.engine.topology)
-    await rt.broadcast_scope(scope)
-    return {"ok": True, "mode": req.mode, "defenses": [d.model_dump() for d in scope.engine.topology.defenses]}
+    async with scope.lock:
+        for topo in (scope.engine.topology, scope.engine.initial_topology):
+            topo.defenses = default_defenses(protected_preset=hardened)
+            for v in topo.vlans:
+                if v.vlan_id in (100, 200):
+                    v.isolated = hardened
+            for dev in topo.devices:
+                dev.protections.edr = hardened or dev.device_type in ("siem_server", "edr_server")
+                dev.protections.mfa = hardened or dev.device_type in ("siem_server", "edr_server")
+                dev.protections.pam_enforced = hardened or dev.device_type in ("siem_server", "edr_server", "immutable_backup")
+                dev.protections.waf_enabled = hardened
+                dev.protections.ips_enabled = hardened
+                dev.protections.dns_security = hardened
+                dev.protections.zero_trust_agent = hardened
+                dev.protections.immutable_backup = hardened or dev.device_type == "immutable_backup"
+                dev.protections.patched = hardened or dev.device_type in ("siem_server", "edr_server")
+                for rule in dev.firewall_rules:
+                    if rule.id in ("FW-06", "FW-07"):
+                        rule.action = "deny" if hardened else "allow"
+        scope.engine.network_engine.refresh()
+        scope.engine.defense_engine = DefenseEngine(scope.engine.topology)
+        scope.engine.state_epoch += 1
+        await rt.broadcast_scope(scope)
+        return {"ok": True, "mode": req.mode, "defenses": [d.model_dump() for d in scope.engine.topology.defenses]}
 
 
 @app.post("/api/simulation/compare")
@@ -1715,38 +1803,45 @@ async def start_attack(
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_start", limit=25, window_seconds=60)
     rt = get_runtime()
-    await rt.cancel_scope_stream(scope)
-    scope.engine.speed = req.speed
-    prep = scope.engine.prepare_single_attack(
-        req.attack_id, req.source_device_id, req.target_device_id, reset_first=req.reset_first
-    )
-    if not prep.get("ok"):
-        raise HTTPException(status_code=400, detail=prep.get("error", "Errore avvio simulazione"))
+    async with scope.lock:
+        await rt.cancel_scope_stream(scope)
+        scope.engine.speed = req.speed
+        prep = scope.engine.prepare_single_attack(
+            req.attack_id, req.source_device_id, req.target_device_id, reset_first=req.reset_first
+        )
+        if not prep.get("ok"):
+            raise HTTPException(status_code=400, detail=prep.get("error", "Errore avvio simulazione"))
+        if scope.room and req.reset_first:
+            scope.room.revealed = False
+            scope.room.blind_active = True
 
-    attack_name = ATTACK_BY_ID[req.attack_id].name
-    if req.mode == "run":
-        scope.engine.run_all()
-        if not scope.room:
-            rt.persist_if_completed(scope.caller_ctx, attack_name, owner_id=scope.owner_id)
-        await rt.broadcast_scope(scope)
-        return rt.serialize_state_for_caller(scope.caller_key)
-    elif req.mode == "step":
-        scope.engine.status = "paused"
-        scope.engine.step()
-        if not scope.room:
-            rt.persist_if_completed(scope.caller_ctx, attack_name, owner_id=scope.owner_id)
-        await rt.broadcast_scope(scope)
-        return rt.serialize_state_for_caller(scope.caller_key)
-    else:
-        scope.engine.status = "running"
-        await rt.broadcast_scope(scope)
-        if scope.room:
-            rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
-                rt.run_room_stream_loop(scope.room, attack_name)
-            )
+        attack_name = ATTACK_BY_ID[req.attack_id].name
+        expected_epoch = scope.engine.state_epoch
+        if req.mode == "run":
+            scope.engine.run_all()
+            if not scope.room:
+                rt.persist_if_completed(scope.caller_ctx, attack_name, owner_id=scope.owner_id)
+            await rt.broadcast_scope(scope)
+            return rt.serialize_state_for_caller(scope.caller_key)
+        elif req.mode == "step":
+            scope.engine.status = "paused"
+            scope.engine.step()
+            if not scope.room:
+                rt.persist_if_completed(scope.caller_ctx, attack_name, owner_id=scope.owner_id)
+            await rt.broadcast_scope(scope)
+            return rt.serialize_state_for_caller(scope.caller_key)
         else:
-            scope.caller_ctx.stream_task = asyncio.create_task(rt.run_stream_loop(scope.caller_ctx, attack_name))
-        return rt.serialize_state_for_caller(scope.caller_key)
+            scope.engine.status = "running"
+            await rt.broadcast_scope(scope)
+            if scope.room:
+                rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
+                    rt.run_room_stream_loop(scope.room, attack_name, expected_epoch)
+                )
+            else:
+                scope.caller_ctx.stream_task = asyncio.create_task(
+                    rt.run_stream_loop(scope.caller_ctx, attack_name, expected_epoch)
+                )
+            return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/start-chain")
@@ -1757,43 +1852,50 @@ async def start_chain(
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_start", limit=25, window_seconds=60)
     rt = get_runtime()
-    await rt.cancel_scope_stream(scope)
-    scope.engine.speed = req.speed
+    async with scope.lock:
+        await rt.cancel_scope_stream(scope)
+        scope.engine.speed = req.speed
 
-    chain: Optional[AttackChain] = req.custom_chain
-    if not chain and req.chain_id:
-        all_chains = PREBUILT_ATTACK_CHAINS + rt.repo.list_custom_chains(owner_id=scope.owner_id)
-        chain = next((c for c in all_chains if c.id == req.chain_id), None)
-    if not chain:
-        raise HTTPException(status_code=404, detail="Attack Chain non trovata o non fornita")
+        chain: Optional[AttackChain] = req.custom_chain
+        if not chain and req.chain_id:
+            all_chains = PREBUILT_ATTACK_CHAINS + rt.repo.list_custom_chains(owner_id=scope.owner_id)
+            chain = next((c for c in all_chains if c.id == req.chain_id), None)
+        if not chain:
+            raise HTTPException(status_code=404, detail="Attack Chain non trovata o non fornita")
 
-    prep = scope.engine.prepare_attack_chain(chain, reset_first=req.reset_first)
-    if not prep.get("ok"):
-        raise HTTPException(status_code=400, detail=prep.get("error", "Errore preparazione catena"))
+        prep = scope.engine.prepare_attack_chain(chain, reset_first=req.reset_first)
+        if not prep.get("ok"):
+            raise HTTPException(status_code=400, detail=prep.get("error", "Errore preparazione catena"))
+        if scope.room and req.reset_first:
+            scope.room.revealed = False
+            scope.room.blind_active = True
 
-    if req.mode == "run":
-        scope.engine.run_all()
-        if not scope.room:
-            rt.persist_if_completed(scope.caller_ctx, chain.name, owner_id=scope.owner_id)
-        await rt.broadcast_scope(scope)
-        return rt.serialize_state_for_caller(scope.caller_key)
-    elif req.mode == "step":
-        scope.engine.status = "paused"
-        scope.engine.step()
-        if not scope.room:
-            rt.persist_if_completed(scope.caller_ctx, chain.name, owner_id=scope.owner_id)
-        await rt.broadcast_scope(scope)
-        return rt.serialize_state_for_caller(scope.caller_key)
-    else:
-        scope.engine.status = "running"
-        await rt.broadcast_scope(scope)
-        if scope.room:
-            rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
-                rt.run_room_stream_loop(scope.room, chain.name)
-            )
+        expected_epoch = scope.engine.state_epoch
+        if req.mode == "run":
+            scope.engine.run_all()
+            if not scope.room:
+                rt.persist_if_completed(scope.caller_ctx, chain.name, owner_id=scope.owner_id)
+            await rt.broadcast_scope(scope)
+            return rt.serialize_state_for_caller(scope.caller_key)
+        elif req.mode == "step":
+            scope.engine.status = "paused"
+            scope.engine.step()
+            if not scope.room:
+                rt.persist_if_completed(scope.caller_ctx, chain.name, owner_id=scope.owner_id)
+            await rt.broadcast_scope(scope)
+            return rt.serialize_state_for_caller(scope.caller_key)
         else:
-            scope.caller_ctx.stream_task = asyncio.create_task(rt.run_stream_loop(scope.caller_ctx, chain.name))
-        return rt.serialize_state_for_caller(scope.caller_key)
+            scope.engine.status = "running"
+            await rt.broadcast_scope(scope)
+            if scope.room:
+                rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
+                    rt.run_room_stream_loop(scope.room, chain.name, expected_epoch)
+                )
+            else:
+                scope.caller_ctx.stream_task = asyncio.create_task(
+                    rt.run_stream_loop(scope.caller_ctx, chain.name, expected_epoch)
+                )
+            return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/step")
@@ -1803,37 +1905,42 @@ async def step_simulation(
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
     rt = get_runtime()
-    if scope.engine.pending_steps and scope.engine.status in ("idle", "paused", "running"):
-        scope.engine.status = "paused"
-    scope.engine.step()
-    scenario_name = (
-        ATTACK_BY_ID[scope.engine.current_attack_id].name
-        if scope.engine.current_attack_id in ATTACK_BY_ID
-        else (scope.engine.current_scenario_name or scope.engine.current_chain_id or "Simulazione Step-by-Step")
-    )
-    if not scope.room:
-        rt.persist_if_completed(scope.caller_ctx, scenario_name, owner_id=scope.owner_id)
-    await rt.broadcast_scope(scope)
-    return rt.serialize_state_for_caller(scope.caller_key)
+    async with scope.lock:
+        if scope.engine.pending_steps and scope.engine.status in ("idle", "paused", "running"):
+            scope.engine.status = "paused"
+        scope.engine.step()
+        scenario_name = (
+            ATTACK_BY_ID[scope.engine.current_attack_id].name
+            if scope.engine.current_attack_id in ATTACK_BY_ID
+            else (scope.engine.current_scenario_name or scope.engine.current_chain_id or "Simulazione Step-by-Step")
+        )
+        if not scope.room:
+            rt.persist_if_completed(scope.caller_ctx, scenario_name, owner_id=scope.owner_id)
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
 
 
 async def _play_scope(rt: AppRuntime, scope: ActiveContext) -> Dict[str, Any]:
-    if not scope.engine.pending_steps:
-        return rt.serialize_state_for_caller(scope.caller_key)
-    scope.engine.status = "running"
-    scenario_name = (
-        ATTACK_BY_ID[scope.engine.current_attack_id].name
-        if scope.engine.current_attack_id in ATTACK_BY_ID
-        else (scope.engine.current_scenario_name or scope.engine.current_chain_id or "Attack Chain")
-    )
-    await rt.cancel_scope_stream(scope)
-    if scope.room:
-        rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
-            rt.run_room_stream_loop(scope.room, scenario_name)
+    async with scope.lock:
+        if not scope.engine.pending_steps:
+            return rt.serialize_state_for_caller(scope.caller_key)
+        await rt.cancel_scope_stream(scope)
+        scope.engine.status = "running"
+        scenario_name = (
+            ATTACK_BY_ID[scope.engine.current_attack_id].name
+            if scope.engine.current_attack_id in ATTACK_BY_ID
+            else (scope.engine.current_scenario_name or scope.engine.current_chain_id or "Attack Chain")
         )
-    else:
-        scope.caller_ctx.stream_task = asyncio.create_task(rt.run_stream_loop(scope.caller_ctx, scenario_name))
-    return rt.serialize_state_for_caller(scope.caller_key)
+        expected_epoch = scope.engine.state_epoch
+        if scope.room:
+            rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
+                rt.run_room_stream_loop(scope.room, scenario_name, expected_epoch)
+            )
+        else:
+            scope.caller_ctx.stream_task = asyncio.create_task(
+                rt.run_stream_loop(scope.caller_ctx, scenario_name, expected_epoch)
+            )
+        return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/play")
@@ -1848,10 +1955,11 @@ async def play_simulation(
 @app.post("/api/simulation/pause")
 async def pause_simulation(scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
-    await rt.cancel_scope_stream(scope)
-    scope.engine.pause()
-    await rt.broadcast_scope(scope)
-    return rt.serialize_state_for_caller(scope.caller_key)
+    async with scope.lock:
+        await rt.cancel_scope_stream(scope)
+        scope.engine.pause()
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/resume")
@@ -1866,19 +1974,18 @@ async def resume_simulation(
 @app.post("/api/simulation/stop")
 async def stop_simulation(scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
-    await rt.cancel_scope_stream(scope)
-    scope.engine.stop()
-    await rt.broadcast_scope(scope)
-    return rt.serialize_state_for_caller(scope.caller_key)
+    async with scope.lock:
+        await rt.cancel_scope_stream(scope)
+        scope.engine.stop()
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/reset")
 async def reset_simulation(scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
-    await rt.cancel_scope_stream(scope)
-    scope.engine.reset()
-    await rt.broadcast_scope(scope)
-    return rt.serialize_state_for_caller(scope.caller_key)
+    async with scope.lock:
+        return await rt._reset_scope_locked(scope)
 
 
 @app.put("/api/simulation/speed")
@@ -1887,9 +1994,10 @@ async def set_simulation_speed(
     scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    scope.engine.speed = req.speed
-    await rt.broadcast_scope(scope)
-    return {"ok": True, "speed": scope.engine.speed}
+    async with scope.lock:
+        scope.engine.speed = req.speed
+        await rt.broadcast_scope(scope)
+        return {"ok": True, "speed": scope.engine.speed}
 
 
 # =============================================================================
@@ -1920,9 +2028,10 @@ async def configure_soc_noise(
     scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.configure_noise(req.noise_level, seed=req.seed, tick=scope.engine.tick)
-    await rt.broadcast_scope(scope)
-    return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
+    async with scope.lock:
+        res = scope.engine.soc_engine.configure_noise(req.noise_level, seed=req.seed, tick=scope.engine.tick)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/alerts/{alert_id}/triage")
@@ -1932,30 +2041,32 @@ async def triage_soc_alert(
     scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.triage_alert(
-        alert_id=alert_id,
-        action=req.action,
-        actor=scope.actor_label,
-        note=req.note,
-        tick=scope.engine.tick,
-    )
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    if scope.is_blind_trainee:
-        res["alert"] = sanitize_alert_for_trainee(res["alert"])
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.triage_alert(
+            alert_id=alert_id,
+            action=req.action,
+            actor=scope.actor_label,
+            note=req.note,
+            tick=scope.engine.tick,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        if scope.is_blind_trainee:
+            res["alert"] = sanitize_alert_for_trainee(res["alert"])
+        await rt.broadcast_scope(scope)
+        return res
 
 
 @app.post("/api/soc/incidents")
 async def open_incident(req: OpenIncidentRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    inc = scope.engine.soc_engine.open_incident(req.title, req.alert_ids, severity=req.severity)
-    inc_dict = inc.model_dump()
-    if scope.is_blind_trainee:
-        inc_dict["mitre_techniques"] = []
-    await rt.broadcast_scope(scope)
-    return {"ok": True, "incident": inc_dict}
+    async with scope.lock:
+        inc = scope.engine.soc_engine.open_incident(req.title, req.alert_ids, severity=req.severity)
+        inc_dict = inc.model_dump()
+        if scope.is_blind_trainee:
+            inc_dict["mitre_techniques"] = []
+        await rt.broadcast_scope(scope)
+        return {"ok": True, "incident": inc_dict}
 
 
 @app.patch("/api/soc/alerts/{alert_id}")
@@ -1965,13 +2076,14 @@ async def update_alert(
     scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.update_alert_status(alert_id, req.status)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    if scope.is_blind_trainee:
-        res["alert"] = sanitize_alert_for_trainee(res["alert"])
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.update_alert_status(alert_id, req.status)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        if scope.is_blind_trainee:
+            res["alert"] = sanitize_alert_for_trainee(res["alert"])
+        await rt.broadcast_scope(scope)
+        return res
 
 
 @app.patch("/api/soc/incidents/{incident_id}")
@@ -1981,71 +2093,76 @@ async def update_incident(
     scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.update_incident_status(incident_id, req.status, req.note)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    if scope.is_blind_trainee:
-        res["incident"]["mitre_techniques"] = []
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.update_incident_status(incident_id, req.status, req.note)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        if scope.is_blind_trainee:
+            res["incident"]["mitre_techniques"] = []
+        await rt.broadcast_scope(scope)
+        return res
 
 
 @app.post("/api/soc/actions/isolate")
 async def soc_isolate(req: IsolateDeviceRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.isolate_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    scope.engine.network_engine.refresh()
-    scope.engine._emit("soc_action", Severity.MEDIUM, res["message"], target_id=req.device_id)
-    if res.get("collateral_damage"):
-        scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"], target_id=req.device_id)
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.isolate_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        scope.engine.network_engine.refresh()
+        scope.engine._emit("soc_action", Severity.MEDIUM, res["message"], target_id=req.device_id)
+        if res.get("collateral_damage"):
+            scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"], target_id=req.device_id)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/unisolate")
 @app.post("/api/soc/actions/unisolate")
 async def soc_unisolate(req: IsolateDeviceRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.unisolate_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    scope.engine.network_engine.refresh()
-    scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.unisolate_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        scope.engine.network_engine.refresh()
+        scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/actions/block")
 async def soc_block(req: BlockTrafficRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.block_communication(
-        req.firewall_id or "ngfw-01", req.src_cidr, req.dst_cidr, req.port, tick=scope.engine.tick, actor=scope.actor_label
-    )
-    if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res["message"])
-    scope.engine.network_engine.refresh()
-    scope.engine._emit("soc_action", Severity.MEDIUM, res["message"])
-    if res.get("collateral_damage"):
-        scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"])
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.block_communication(
+            req.firewall_id or "ngfw-01", req.src_cidr, req.dst_cidr, req.port, tick=scope.engine.tick, actor=scope.actor_label
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res["message"])
+        scope.engine.network_engine.refresh()
+        scope.engine._emit("soc_action", Severity.MEDIUM, res["message"])
+        if res.get("collateral_damage"):
+            scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"])
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/unblock-ngfw")
 @app.post("/api/soc/actions/unblock")
 async def soc_unblock(req: UnblockRuleRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.unblock_communication(
-        rule_id=req.rule_id, firewall_id=req.firewall_id, tick=scope.engine.tick, actor=scope.actor_label
-    )
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    scope.engine.network_engine.refresh()
-    scope.engine._emit("recovery", Severity.LOW, res["message"])
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.unblock_communication(
+            rule_id=req.rule_id, firewall_id=req.firewall_id, tick=scope.engine.tick, actor=scope.actor_label
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        scope.engine.network_engine.refresh()
+        scope.engine._emit("recovery", Severity.LOW, res["message"])
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/actions/disable-account")
@@ -2054,14 +2171,15 @@ async def soc_disable_account(
     scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.disable_account(req.device_id, req.username, tick=scope.engine.tick, actor=scope.actor_label)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    scope.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.device_id)
-    if res.get("collateral_damage"):
-        scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"], target_id=req.device_id)
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.disable_account(req.device_id, req.username, tick=scope.engine.tick, actor=scope.actor_label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        scope.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.device_id)
+        if res.get("collateral_damage"):
+            scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"], target_id=req.device_id)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/enable-account")
@@ -2071,43 +2189,47 @@ async def soc_enable_account(
     scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.enable_account(req.device_id, req.username, tick=scope.engine.tick, actor=scope.actor_label)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.enable_account(req.device_id, req.username, tick=scope.engine.tick, actor=scope.actor_label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/actions/scan")
 async def soc_vuln_scan(req: VulnScanRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.run_vulnerability_scan(req.target_device_id, tick=scope.engine.tick)
-    scope.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.target_device_id)
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.run_vulnerability_scan(req.target_device_id, tick=scope.engine.tick)
+        scope.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.target_device_id)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/actions/soar-contain")
 async def soc_soar_contain(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.run_soar_containment(tick=scope.engine.tick)
-    scope.engine.network_engine.refresh()
-    scope.engine._emit("soc_action", Severity.HIGH, res["message"])
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.run_soar_containment(tick=scope.engine.tick)
+        scope.engine.network_engine.refresh()
+        scope.engine._emit("soc_action", Severity.HIGH, res["message"])
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 @app.post("/api/soc/actions/restore")
 async def soc_restore(req: RestoreDeviceRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    res = scope.engine.soc_engine.restore_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res["message"])
-    scope.engine.network_engine.refresh()
-    scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
-    await rt.broadcast_scope(scope)
-    return res
+    async with scope.lock:
+        res = scope.engine.soc_engine.restore_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res["message"])
+        scope.engine.network_engine.refresh()
+        scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
+        await rt.broadcast_scope(scope)
+        return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
 
 
 # =============================================================================
@@ -2211,14 +2333,24 @@ async def simulation_websocket(
     ctx = rt.get_session(ws_key)
     await ctx.ws_manager.connect(websocket)
     try:
-        await websocket.send_json({"type": "simulation_state", "data": rt.serialize_state_for_caller(ws_key)})
+        init_payload = rt.serialize_state_for_caller(ws_key)
+        await websocket.send_json({
+            "type": "simulation_state",
+            "state_epoch": init_payload.get("state_epoch", 1),
+            "data": init_payload,
+        })
         while True:
             raw = await websocket.receive_text()
             ctx.touch()
             if raw == "ping":
                 await websocket.send_json({"type": "pong"})
             elif raw == "get_state":
-                await websocket.send_json({"type": "simulation_state", "data": rt.serialize_state_for_caller(ws_key)})
+                cur_payload = rt.serialize_state_for_caller(ws_key)
+                await websocket.send_json({
+                    "type": "simulation_state",
+                    "state_epoch": cur_payload.get("state_epoch", 1),
+                    "data": cur_payload,
+                })
     except WebSocketDisconnect:
         ctx.ws_manager.disconnect(websocket)
     except Exception:

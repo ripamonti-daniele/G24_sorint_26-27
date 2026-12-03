@@ -31,11 +31,50 @@ from app.models.schemas import (
 )
 
 
+def sanitize_baseline_topology(
+    topology: Topology,
+    reactivate_link_ids: Optional[set[str]] = None,
+) -> Topology:
+    """
+    Returns an immutable-style deep copy of a topology stripped of all runtime
+    attack/containment artifacts (non-healthy device states, compromised credentials,
+    SOC NGFW Priority 1 rules, disabled accounts, and isolation-deactivated links).
+    Preserves intentional structural lab configurations (devices, IPs, VLANs, manual ACLs, defenses).
+    """
+    clean = copy.deepcopy(topology)
+    for dev in clean.devices:
+        dev.firewall_rules = [
+            r for r in dev.firewall_rules
+            if not (r.id.startswith("SOC-BLK-") or (r.priority == 1 and "soc" in (r.description or "").lower()))
+        ]
+        for usr in dev.users:
+            usr.disabled = False
+            usr.compromised = False
+        was_mutated = (
+            dev.status != DeviceStatus.HEALTHY
+            or dev.compromised_via is not None
+            or dev.availability < 100.0
+            or dev.latency_ms > 50.0
+        )
+        dev.compromised_via = None
+        if was_mutated:
+            dev.status = DeviceStatus.HEALTHY
+            dev.availability = 100.0
+            dev.latency_ms = 5.0
+            dev.cpu_load = 18.0
+    if reactivate_link_ids:
+        for lk in clean.links:
+            if lk.id in reactivate_link_ids:
+                lk.active = True
+    return clean
+
+
 class SimulationEngine:
     def __init__(self, topology: Topology):
         self.simulation_id: str = f"SIM-{uuid.uuid4().hex[:8].upper()}"
-        self.initial_topology: Topology = copy.deepcopy(topology)
-        self.topology: Topology = copy.deepcopy(topology)
+        self.state_epoch: int = 1
+        self.initial_topology: Topology = sanitize_baseline_topology(topology)
+        self.topology: Topology = copy.deepcopy(self.initial_topology)
         self.network_engine = NetworkEngine(self.topology)
         self.defense_engine = DefenseEngine(self.topology)
         self.soc_engine = SocEngine(self.topology)
@@ -55,12 +94,45 @@ class SimulationEngine:
         self.active_edges: List[Dict[str, str]] = []
 
     def load_topology(self, topology: Topology) -> None:
-        self.initial_topology = copy.deepcopy(topology)
+        self.initial_topology = sanitize_baseline_topology(topology)
         self.reset()
 
+    def update_structural_topology(self, topology: Topology) -> None:
+        """
+        Applies structural Network Lab changes to initial_topology while stripping
+        any leaked runtime attack/SOC artifacts, preserving clean rollback invariants.
+        """
+        isolated_links = {
+            lid
+            for snap in self.soc_engine._isolated_snapshots.values()
+            for lid in snap.get("deactivated_links", [])
+        }
+        clean_base = sanitize_baseline_topology(topology, reactivate_link_ids=isolated_links)
+        same_id = (topology.id == self.topology.id)
+        has_runtime_activity = bool(
+            self.events
+            or self.soc_engine.alerts
+            or self.soc_engine.collateral_events
+            or self.status != "idle"
+            or any(d.status != DeviceStatus.HEALTHY for d in self.topology.devices)
+        )
+        if not same_id or not has_runtime_activity:
+            self.load_topology(clean_base)
+            return
+
+        self.initial_topology = clean_base
+        self.topology = copy.deepcopy(topology)
+        self.network_engine = NetworkEngine(self.topology)
+        self.defense_engine = DefenseEngine(self.topology)
+        self.soc_engine.topology = self.topology
+        self.risk_engine = RiskEngine(self.topology)
+        self.state_epoch += 1
+
     def reset(self) -> None:
+        self.state_epoch += 1
         self.topology = copy.deepcopy(self.initial_topology)
         self.network_engine = NetworkEngine(self.topology)
+        self.network_engine.refresh()
         self.defense_engine = DefenseEngine(self.topology)
         self.soc_engine.reset(self.topology)
         self.risk_engine = RiskEngine(self.topology)
@@ -119,6 +191,10 @@ class SimulationEngine:
             return {"ok": False, "error": f"Attacco '{attack_id}' non trovato nel catalogo"}
         if reset_first:
             self.reset()
+        else:
+            self.state_epoch += 1
+            self.failed_chain_targets = set()
+        self.current_chain_id = None
         self.current_attack_id = attack_id
         self.current_scenario_name = ATTACK_BY_ID[attack_id].name
         self.status = "running"
@@ -148,6 +224,10 @@ class SimulationEngine:
     def prepare_attack_chain(self, chain: AttackChain, reset_first: bool = True) -> Dict[str, Any]:
         if reset_first:
             self.reset()
+        else:
+            self.state_epoch += 1
+            self.failed_chain_targets = set()
+        self.current_attack_id = None
         self.current_chain_id = chain.id
         self.current_scenario_name = chain.name
         self.status = "running"
@@ -668,6 +748,7 @@ class SimulationEngine:
         )
         return {
             "simulation_id": self.simulation_id,
+            "state_epoch": self.state_epoch,
             "status": self.status,
             "tick": self.tick,
             "speed": self.speed,

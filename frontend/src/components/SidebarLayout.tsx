@@ -62,6 +62,8 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
     classroom,
     leaveRoom,
     revealRoom,
+    isResetting,
+    resetSimulation,
   } = useCyberStore();
 
   const [showClassroom, setShowClassroom] = useState(false);
@@ -78,13 +80,7 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
     : NAV_ITEMS;
 
   const handleQuickReset = async () => {
-    try {
-      const st = await api.resetSimulation();
-      applySimState(st);
-      setToast('Simulazione ripristinata allo stato iniziale pulito');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Errore reset');
-    }
+    await resetSimulation();
   };
 
   const handleQuickStep = async () => {
@@ -396,11 +392,12 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
             {!isBlindTrainee && (
               <button
                 onClick={handleQuickReset}
-                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium"
+                disabled={isResetting}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 text-xs font-medium"
                 title="Ripristina lo stato iniziale della topologia"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Reset</span>
+                <RotateCcw className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">{isResetting ? 'Reset...' : 'Reset'}</span>
               </button>
             )}
 

@@ -32,11 +32,19 @@ export const SimulatorView: React.FC = () => {
     setPreselectedAttackId,
     applySimState,
     refreshChains,
+    resetSimulation,
+    isResetting,
     setToast,
     setError,
   } = useCyberStore();
 
   const devices = simState?.topology.devices || [];
+
+  useEffect(() => {
+    if (simState?.speed !== undefined) {
+      setSpeed(simState.speed);
+    }
+  }, [simState?.state_epoch, simState?.speed]);
 
   const [modeTab, setModeTab] = useState<'single' | 'chain' | 'builder'>('single');
   const [catFilter, setCatFilter] = useState('Tutte');
@@ -208,7 +216,13 @@ export const SimulatorView: React.FC = () => {
           </div>
 
           <button
-            onClick={async () => applySimState(await api.playSimulation())}
+            onClick={async () => {
+              try {
+                applySimState(await api.playSimulation());
+              } catch (e) {
+                setError(e instanceof Error ? e.message : 'Errore avvio play');
+              }
+            }}
             disabled={(simState?.pending_steps ?? 0) === 0 || simState?.status === 'running'}
             className="p-1.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-40 text-emerald-300 border border-emerald-500/30"
             title="Play / Riprendi"
@@ -216,7 +230,13 @@ export const SimulatorView: React.FC = () => {
             <Play className="w-4 h-4" />
           </button>
           <button
-            onClick={async () => applySimState(await api.pauseSimulation())}
+            onClick={async () => {
+              try {
+                applySimState(await api.pauseSimulation());
+              } catch (e) {
+                setError(e instanceof Error ? e.message : 'Errore pausa');
+              }
+            }}
             disabled={simState?.status !== 'running'}
             className="p-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-40 text-amber-300 border border-amber-500/30"
             title="Pausa"
@@ -224,7 +244,13 @@ export const SimulatorView: React.FC = () => {
             <Pause className="w-4 h-4" />
           </button>
           <button
-            onClick={async () => applySimState(await api.stepSimulation())}
+            onClick={async () => {
+              try {
+                applySimState(await api.stepSimulation());
+              } catch (e) {
+                setError(e instanceof Error ? e.message : 'Errore avanzamento step');
+              }
+            }}
             disabled={(simState?.pending_steps ?? 0) === 0}
             className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 font-semibold"
             title="Avanza di 1 Tick"
@@ -232,17 +258,25 @@ export const SimulatorView: React.FC = () => {
             <StepForward className="w-3.5 h-3.5" /> Step
           </button>
           <button
-            onClick={async () => applySimState(await api.stopSimulation())}
+            onClick={async () => {
+              try {
+                applySimState(await api.stopSimulation());
+              } catch (e) {
+                setError(e instanceof Error ? e.message : 'Errore stop');
+              }
+            }}
             className="p-1.5 rounded bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30"
             title="Interrompi"
           >
             <Square className="w-4 h-4" />
           </button>
           <button
-            onClick={async () => applySimState(await api.resetSimulation())}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold"
+            onClick={() => void resetSimulation()}
+            disabled={isResetting}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 font-semibold"
           >
-            <RotateCcw className="w-3.5 h-3.5" /> Ripristina
+            <RotateCcw className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`} />{' '}
+            {isResetting ? 'Ripristino...' : 'Ripristina'}
           </button>
         </div>
       </div>

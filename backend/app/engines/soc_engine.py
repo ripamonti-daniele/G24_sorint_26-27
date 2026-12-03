@@ -529,7 +529,20 @@ class SocEngine:
         if not dev:
             return {"ok": False, "message": f"Dispositivo {device_id} non trovato"}
 
-        was_healthy = (dev.status in (DeviceStatus.HEALTHY, DeviceStatus.EXPOSED)) and (not dev.compromised_via)
+        col_snap = self._collateral_device_snapshots.get(device_id)
+        if col_snap is not None and not dev.compromised_via:
+            was_healthy = col_snap["status"] in (DeviceStatus.HEALTHY, DeviceStatus.EXPOSED)
+            orig_status = col_snap["status"]
+            orig_avail = col_snap["availability"]
+            orig_lat = col_snap["latency_ms"]
+            orig_cpu = col_snap["cpu_load"]
+        else:
+            was_healthy = (dev.status in (DeviceStatus.HEALTHY, DeviceStatus.EXPOSED)) and (not dev.compromised_via)
+            orig_status = dev.status
+            orig_avail = dev.availability
+            orig_lat = dev.latency_ms
+            orig_cpu = dev.cpu_load
+
         if device_id not in self._isolated_snapshots:
             deactivated_links: List[str] = []
             for link in self.topology.links:
@@ -537,10 +550,10 @@ class SocEngine:
                     link.active = False
                     deactivated_links.append(link.id)
             self._isolated_snapshots[device_id] = {
-                "status": dev.status,
-                "availability": dev.availability,
-                "latency_ms": dev.latency_ms,
-                "cpu_load": dev.cpu_load,
+                "status": orig_status,
+                "availability": orig_avail,
+                "latency_ms": orig_lat,
+                "cpu_load": orig_cpu,
                 "was_healthy": was_healthy,
                 "deactivated_links": deactivated_links,
             }

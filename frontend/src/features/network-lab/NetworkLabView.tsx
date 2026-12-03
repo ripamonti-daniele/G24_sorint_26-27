@@ -212,7 +212,15 @@ const NetworkLabInner: React.FC = () => {
         };
       })
     );
-  }, [topology, simState?.active_edges, selectedDeviceId, selectedEdgeId]);
+  }, [topology, simState?.active_edges, simState?.state_epoch, selectedDeviceId, selectedEdgeId]);
+
+  useEffect(() => {
+    setPingResult(null);
+    setSelectedEdgeId(null);
+    setSelectedDeviceId((cur) =>
+      cur && !topology?.devices.some((d) => d.id === cur) ? null : cur
+    );
+  }, [simState?.state_epoch]);
 
   const onNodesChange = useCallback((changes: NodeChange<Node<CyberNodeData>>[]) => {
     setNodes((nds) => applyNodeChanges(changes, nds));
@@ -752,6 +760,7 @@ const NetworkLabInner: React.FC = () => {
         {/* Right Device Inspector */}
         {selectedDevice && (
           <DeviceInspector
+            key={`${selectedDevice.id}-${simState?.state_epoch ?? 0}-${selectedDevice.status}`}
             device={selectedDevice}
             allDevices={topology.devices}
             vlans={topology.vlans}

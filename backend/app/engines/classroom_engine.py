@@ -4,6 +4,7 @@ Manages Instructor/Trainee rooms, server-side anti-spoiler sanitization,
 operational SOC Debrief Scorecard, and Incident Report rendering.
 """
 from __future__ import annotations
+import asyncio
 import copy
 from datetime import datetime, timezone
 import json
@@ -11,7 +12,7 @@ import secrets
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.engines.simulation_engine import SimulationEngine
+from app.engines.simulation_engine import SimulationEngine, sanitize_baseline_topology
 from app.models.schemas import (
     ClassroomScorecard,
     DeviceStatus,
@@ -40,11 +41,20 @@ class ClassroomRoom:
         self.revealed: bool = False
         self.created_at: str = datetime.now(timezone.utc).isoformat()
         self.last_accessed: float = time.monotonic()
+        self.lock: asyncio.Lock = asyncio.Lock()
         self.trainees: Dict[str, Dict[str, str]] = {}  # session_key -> {"display_name", "joined_at"}
 
-        self.engine = SimulationEngine(copy.deepcopy(topology))
+        self.engine = SimulationEngine(sanitize_baseline_topology(topology))
         self.engine.soc_engine.noise_level = noise_level
         self.engine.soc_engine.noise_seed = noise_seed
+        self.engine.soc_engine.reset(self.engine.topology)
+
+    def reset_round(self) -> None:
+        """Resets engine state and restores Blind SOC mode for a clean new classroom round."""
+        self.engine.reset()
+        self.revealed = False
+        self.blind_active = True
+        self.touch()
 
     def touch(self) -> None:
         self.last_accessed = time.monotonic()
@@ -330,6 +340,7 @@ class ClassroomManager:
         noise_level: str = "off",
         noise_seed: Optional[int] = None,
         display_name: str = "Instructor",
+        min_epoch: int = 0,
     ) -> ClassroomRoom:
         self._cleanup_expired()
         # Clean up any prior room membership cleanly
@@ -349,6 +360,7 @@ class ClassroomManager:
             noise_level=noise_level,
             noise_seed=noise_seed,
         )
+        room.engine.state_epoch = max(room.engine.state_epoch, min_epoch + 1)
         self.rooms[code] = room
         self.membership[caller_key] = (code, "instructor")
         return room

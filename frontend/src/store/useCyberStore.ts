@@ -45,6 +45,8 @@ interface CyberStore {
 
   wsConnected: boolean;
   loading: boolean;
+  isResetting: boolean;
+  stateEpoch: number;
   error: string | null;
   toast: string | null;
   setToast: (msg: string | null) => void;
@@ -74,7 +76,8 @@ interface CyberStore {
   refreshChains: () => Promise<void>;
   refreshTopologies: () => Promise<void>;
 
-  applySimState: (state: SimulationState) => void;
+  applySimState: (state: SimulationState, options?: { forceEpoch?: boolean }) => void;
+  resetSimulation: () => Promise<void>;
   saveTopologyToLab: (topo: Topology) => Promise<void>;
   loadPreset: (preset: 'default' | 'protected') => Promise<void>;
 }
@@ -84,6 +87,7 @@ let reconnectTimer: number | null = null;
 let wsReconnectAttempt = 0;
 let wsConnectEpoch = 0;
 let wsConnecting = false;
+let dashboardFetchSeq = 0;
 
 async function connectSimulationWs(
   force: boolean,
@@ -177,6 +181,8 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   wsConnected: false,
   loading: false,
+  isResetting: false,
+  stateEpoch: 0,
   error: null,
   toast: null,
   setToast: (msg) => set({ toast: msg }),
@@ -194,16 +200,77 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   classroom: null,
 
-  applySimState: (state) => {
+  applySimState: (state, options) => {
+    const forceEpoch = Boolean(options?.forceEpoch);
+    if (!forceEpoch && get().isResetting) {
+      return;
+    }
+    const curEpoch = get().stateEpoch;
+    const incomingEpoch = state.state_epoch ?? 0;
+    const curRoom = get().classroom?.room_code ?? null;
+    const incRoom = state.classroom?.room_code ?? null;
+
+    if (
+      !forceEpoch &&
+      curRoom === incRoom &&
+      curEpoch > 0 &&
+      incomingEpoch > 0 &&
+      incomingEpoch < curEpoch
+    ) {
+      return;
+    }
+
     const prevTab = get().activeTab;
     const cls = state.classroom ?? null;
     const isBlindTrainee = Boolean(cls && cls.role === 'trainee' && !cls.revealed);
+    const nextEpoch = incomingEpoch > 0 ? incomingEpoch : curEpoch;
     set({
       simState: state,
+      stateEpoch: nextEpoch,
       classroom: cls,
+      error: nextEpoch > curEpoch || forceEpoch ? null : get().error,
       ...(isBlindTrainee && prevTab === 'simulator' ? { activeTab: 'soc' } : {}),
     });
-    api.getDashboard().then((dash) => set({ dashboard: dash })).catch(() => {});
+
+    const seq = ++dashboardFetchSeq;
+    api
+      .getDashboard()
+      .then((dash) => {
+        if (seq === dashboardFetchSeq) {
+          set({ dashboard: dash });
+        }
+      })
+      .catch(() => {});
+  },
+
+  resetSimulation: async () => {
+    if (get().isResetting) return;
+    set({ isResetting: true, error: null });
+    try {
+      const st = await api.resetSimulation();
+      const prevTab = get().activeTab;
+      const cls = st.classroom ?? null;
+      const isBlindTrainee = Boolean(cls && cls.role === 'trainee' && !cls.revealed);
+      const seq = ++dashboardFetchSeq;
+      set({
+        simState: st,
+        stateEpoch: st.state_epoch ?? get().stateEpoch + 1,
+        classroom: cls,
+        isResetting: false,
+        error: null,
+        toast: 'Simulazione ripristinata allo stato iniziale pulito',
+        ...(isBlindTrainee && prevTab === 'simulator' ? { activeTab: 'soc' } : {}),
+      });
+      const dash = await api.getDashboard().catch(() => null);
+      if (dash && seq === dashboardFetchSeq) {
+        set({ dashboard: dash });
+      }
+    } catch (err) {
+      set({
+        isResetting: false,
+        error: err instanceof Error ? err.message : 'Errore reset simulazione',
+      });
+    }
   },
 
   loginUser: async (identifier, password) => {
@@ -215,9 +282,8 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
       const restored = await api.restoreSyncState();
       if (restored.restored && restored.state) {
+        get().applySimState(restored.state, { forceEpoch: true });
         set({
-          simState: restored.state,
-          classroom: restored.state.classroom ?? null,
           activeTab: (restored.active_tab as ActiveTab) || 'dashboard',
           lastSyncedAt: restored.last_synced_at,
         });
@@ -371,6 +437,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       set({
         authChecked: true,
         simState: state,
+        stateEpoch: state.state_epoch ?? 1,
         classroom: state.classroom ?? null,
         dashboard: dash,
         deviceCatalog: devCat.devices,
@@ -397,8 +464,11 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   refreshDashboard: async () => {
     try {
+      const seq = ++dashboardFetchSeq;
       const dash = await api.getDashboard();
-      set({ dashboard: dash });
+      if (seq === dashboardFetchSeq) {
+        set({ dashboard: dash });
+      }
     } catch {
       // ignore
     }
@@ -406,7 +476,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   refreshState: async () => {
     const state = await api.getState();
-    get().applySimState(state);
+    get().applySimState(state, { forceEpoch: true });
   },
 
   refreshChains: async () => {
@@ -431,7 +501,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
   createRoom: async (displayName = 'Instructor') => {
     const res = await api.createClassroom(displayName);
     setStoredInstructorKey(res.instructor_key);
-    get().applySimState(res.state);
+    get().applySimState(res.state, { forceEpoch: true });
     await Promise.all([get().refreshDashboard(), get().refreshTopologies()]);
     set({
       toast: `Stanza Blind SOC ${res.room_code} creata (ruolo Instructor). Condividi il codice con l'aula.`,
@@ -442,7 +512,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
   joinRoom: async (roomCode, displayName = 'SOC Analyst') => {
     const res = await api.joinClassroom(roomCode, displayName);
     setStoredInstructorKey(null);
-    get().applySimState(res.state);
+    get().applySimState(res.state, { forceEpoch: true });
     set({
       activeTab: res.role === 'trainee' && !res.revealed ? 'soc' : get().activeTab,
       toast:
@@ -456,7 +526,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
   leaveRoom: async () => {
     const res = await api.leaveClassroom();
     setStoredInstructorKey(null);
-    get().applySimState(res.state);
+    get().applySimState(res.state, { forceEpoch: true });
     await Promise.all([get().refreshDashboard(), get().refreshTopologies(), get().refreshChains()]);
     set({ toast: 'Sei uscito dalla stanza aula. Workspace personale ripristinato.' });
   },
@@ -464,7 +534,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
   revealRoom: async () => {
     const code = get().classroom?.room_code;
     const res = await api.revealClassroom(code || undefined);
-    get().applySimState(res.state);
+    get().applySimState(res.state, { forceEpoch: true });
     set({
       toast: 'Debriefing sbloccato: truth, falsi positivi e pagella (0-100) ora visibili a tutta l’aula!',
     });
@@ -472,21 +542,25 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
 
   saveTopologyToLab: async (topo) => {
     const res = await api.updateActiveTopology(topo);
-    const cur = get().simState;
-    if (cur) {
-      set({ simState: { ...cur, topology: res.topology } });
+    if (res.state) {
+      get().applySimState(res.state, { forceEpoch: true });
+    } else {
+      const cur = get().simState;
+      if (cur) {
+        set({ simState: { ...cur, topology: res.topology } });
+      }
+      await get().refreshDashboard();
     }
     if (get().user) {
       set({ lastSyncedAt: new Date().toISOString() });
     }
-    await get().refreshDashboard();
   },
 
   loadPreset: async (preset) => {
     set({ loading: true });
     try {
       const res = await api.loadPreset(preset);
-      get().applySimState(res.state);
+      get().applySimState(res.state, { forceEpoch: true });
       await get().refreshTopologies();
       if (get().user) {
         await get().syncNow(true);

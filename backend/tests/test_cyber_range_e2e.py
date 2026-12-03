@@ -1,5 +1,5 @@
 """
-Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 26)
+Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 31)
 """
 from __future__ import annotations
 import os
@@ -1158,3 +1158,324 @@ def test_26_blind_soc_ws_sync_and_leave_isolation():
         assert leave_res.json()["role"] == "solo"
         assert client.get("/api/classroom/status", headers=tr_hdr).json()["role"] == "solo"
         assert client.get("/api/classroom/status", headers=inst_hdr).json()["participants_count"] == 1
+
+
+def assert_clean_post_reset_state(
+    client: TestClient,
+    state: dict,
+    headers: dict | None = None,
+    expected_min_epoch: int | None = None,
+    baseline_reachability: list[tuple[str, str, int | None, bool]] | None = None,
+) -> None:
+    """Reusable structural invariant checker verifying zero residual attack, SOC, collateral, or timeline state after reset."""
+    hdrs = headers or {}
+    assert state["status"] == "idle"
+    assert state["tick"] == 0
+    assert state["pending_steps"] == 0
+    assert state["current_attack_id"] is None
+    assert state["current_chain_id"] is None
+    assert state["events"] == []
+    assert state["alerts"] == []
+    assert state["incidents"] == []
+    assert state["active_edges"] == []
+    assert state["triage_log"] == []
+    if expected_min_epoch is not None:
+        assert state["state_epoch"] >= expected_min_epoch
+
+    for dev in state["topology"]["devices"]:
+        assert dev["status"] == "healthy", f"Device {dev['id']} not healthy after reset: {dev['status']}"
+        assert dev["compromised_via"] is None, f"Device {dev['id']} retained compromised_via={dev['compromised_via']}"
+        assert dev["availability"] == 100.0, f"Device {dev['id']} availability={dev['availability']}"
+        assert not any(
+            r["id"].startswith("SOC-BLK-") for r in dev.get("firewall_rules", [])
+        ), f"Residual SOC NGFW rule on {dev['id']}"
+        for usr in dev.get("users", []):
+            assert usr["disabled"] is False, f"Account {usr['username']}@{dev['id']} stayed disabled"
+            assert usr["compromised"] is False, f"Account {usr['username']}@{dev['id']} stayed compromised"
+
+    risk = state["risk_report"]
+    assert risk["compromised_devices"] == 0
+    assert risk["degraded_or_down_devices"] == 0
+    assert risk["unavailable_services"] == 0
+    assert risk["estimated_cost_eur"] == 0.0
+    assert risk["collateral_downtime_cost_eur"] == 0.0
+    assert risk["collateral_events"] == []
+    for tid, sla in risk["tenant_sla_status"].items():
+        assert sla["sla_ok"] is True, f"Tenant {tid} SLA not healthy after reset"
+        assert sla["availability_pct"] == 100.0
+        assert sla["collateral_affected"] is False
+
+    soc = client.get("/api/soc/overview", headers=hdrs).json()
+    assert soc["alerts"] == []
+    assert soc["incidents"] == []
+    assert soc["affected_devices"] == []
+    assert soc["collateral_events"] == []
+
+    if baseline_reachability:
+        for src_id, dst_id, port, exp in baseline_reachability:
+            r = client.post(
+                "/api/network/reachability",
+                json={"source_id": src_id, "target_id": dst_id, "port": port, "protocol": "TCP"},
+                headers=hdrs,
+            ).json()
+            assert r["reachable"] is exp, f"Reachability mismatch {src_id}->{dst_id}:{port} after reset: {r}"
+
+
+def test_27_reset_after_attack_isolation_ngfw_and_collateral_damage():
+    """Verify full reset after ransomware + isolation + dc-01 collateral + NGFW Priority 1 block + account disable, then deterministic re-run."""
+    with TestClient(api_main.app) as client:
+        hdr = {"X-Session-Id": "guest_reset_27"}
+        init_state = client.get("/api/simulation/state", headers=hdr).json()
+        init_epoch = init_state["state_epoch"]
+        checks = [
+            ("internet", "web-dmz", 443, True),
+            ("ws-admin", "srv-file", 445, True),
+            ("pc-corp-01", "dc-01", 88, True),
+        ]
+
+        # 1. Execute ransomware attack
+        run1 = client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "ransomware", "source_device_id": "ws-admin", "target_device_id": "srv-file", "mode": "run"},
+            headers=hdr,
+        ).json()
+        comp1 = run1["risk_report"]["compromised_devices"]
+        assert comp1 >= 3
+
+        # 2. Apply full set of SOC containment & collateral actions
+        assert client.post("/api/soc/actions/isolate", json={"device_id": "ws-admin"}, headers=hdr).status_code == 200
+        assert client.post("/api/soc/actions/isolate", json={"device_id": "dc-01"}, headers=hdr).status_code == 200
+        assert client.post(
+            "/api/soc/actions/block",
+            json={"firewall_id": "ngfw-01", "src_cidr": "10.0.0.0/8", "dst_cidr": "10.40.0.0/24", "port": "*"},
+            headers=hdr,
+        ).status_code == 200
+        assert client.post(
+            "/api/soc/actions/disable-account",
+            json={"device_id": "dc-01", "username": "svc_sql_spn"},
+            headers=hdr,
+        ).status_code == 200
+        assert client.post("/api/soc/actions/scan", json={}, headers=hdr).status_code == 200
+
+        # 3. Execute atomic reset and assert every invariant holds
+        rst = client.post("/api/simulation/reset", headers=hdr).json()
+        assert_clean_post_reset_state(
+            client,
+            rst,
+            headers=hdr,
+            expected_min_epoch=init_epoch + 2,
+            baseline_reachability=checks,
+        )
+
+        # 4. Re-run exact same attack -> must produce identical deterministic impact (no phantom immunity)
+        run2 = client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "ransomware", "source_device_id": "ws-admin", "target_device_id": "srv-file", "mode": "run"},
+            headers=hdr,
+        ).json()
+        assert run2["risk_report"]["compromised_devices"] == comp1
+
+
+def test_28_reset_mid_attack_chain_and_live_play_race_condition():
+    """Verify resetting mid-chain during live asyncio stream cancels task atomically with zero late tick leakage."""
+    import time
+
+    with TestClient(api_main.app) as client:
+        hdr = {"X-Session-Id": "guest_race_28"}
+        chain1 = PREBUILT_ATTACK_CHAINS[0]
+        chain2 = PREBUILT_ATTACK_CHAINS[1]
+
+        # 1. Start multi-stage chain in step mode, then trigger live Play streaming
+        step_st = client.post(
+            "/api/simulation/start-chain",
+            json={"chain_id": chain1.id, "mode": "step", "speed": 4.0},
+            headers=hdr,
+        ).json()
+        assert step_st["pending_steps"] >= 1
+        assert client.post("/api/simulation/play", headers=hdr).status_code == 200
+        time.sleep(0.35)
+
+        # 2. Reset while background stream task may be active
+        rst = client.post("/api/simulation/reset", headers=hdr).json()
+        rst_epoch = rst["state_epoch"]
+        assert_clean_post_reset_state(client, rst, headers=hdr)
+
+        # 3. Wait past a tick window and confirm zero late steps leaked
+        time.sleep(0.6)
+        later = client.get("/api/simulation/state", headers=hdr).json()
+        assert later["state_epoch"] == rst_epoch
+        assert_clean_post_reset_state(client, later, headers=hdr)
+
+        # 4. Start a completely different second chain cleanly from step 1
+        second = client.post(
+            "/api/simulation/start-chain",
+            json={"chain_id": chain2.id, "mode": "step", "reset_first": True},
+            headers=hdr,
+        ).json()
+        assert second["tick"] == 1
+        assert second["current_chain_id"] == chain2.id
+        assert len(second["events"]) >= 1
+
+
+def test_29_reset_preserves_custom_topology_but_wipes_runtime_artifacts():
+    """Verify structural Network Lab additions/moves survive reset while compromised/isolated/NGFW artifacts never poison baseline."""
+    with TestClient(api_main.app) as client:
+        hdr = {"X-Session-Id": "guest_topo_29"}
+        topo = client.get("/api/topologies/active", headers=hdr).json()["topology"]
+
+        # 1. Add structural custom app node in Network Lab
+        custom_dev = {
+            "id": "custom-app-99",
+            "name": "Custom Lab App 99",
+            "device_type": "app_server",
+            "category": "server",
+            "zone": "Server Farm",
+            "tenant_id": "tenant-alpha",
+            "os": "Ubuntu 24.04",
+            "ip": "10.30.0.99",
+            "subnet": "10.30.0.0/24",
+            "gateway": "10.30.0.1",
+            "vlan_id": 30,
+            "services": [{"name": "HTTPS", "port": 443, "protocol": "TCP", "version": "1.0", "running": True, "vulnerable": False}],
+            "x": 640,
+            "y": 510,
+        }
+        topo["devices"].append(custom_dev)
+        topo["links"].append({
+            "id": "L-CUSTOM-99",
+            "source": "sw-l3-core",
+            "target": "custom-app-99",
+            "link_type": "ethernet",
+            "bandwidth_mbps": 1000,
+            "vlan_ids": [30],
+            "active": True,
+            "encrypted": True,
+        })
+        assert client.put("/api/topologies/active", json=topo, headers=hdr).status_code == 200
+
+        # 2. Execute ransomware + isolate dc-01 + block NGFW
+        client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "ransomware", "source_device_id": "ws-admin", "target_device_id": "srv-file", "mode": "run"},
+            headers=hdr,
+        )
+        client.post("/api/soc/actions/isolate", json={"device_id": "dc-01"}, headers=hdr)
+        client.post(
+            "/api/soc/actions/block",
+            json={"firewall_id": "ngfw-01", "src_cidr": "10.20.0.0/24", "dst_cidr": "10.30.0.0/24", "port": "445"},
+            headers=hdr,
+        )
+
+        # 3. Simulate a mid-incident Network Lab layout move saved via PUT /api/topologies/active
+        dirty_topo = client.get("/api/topologies/active", headers=hdr).json()["topology"]
+        moved_custom = next(d for d in dirty_topo["devices"] if d["id"] == "custom-app-99")
+        moved_custom["x"] = 777
+        moved_custom["y"] = 444
+        assert client.put("/api/topologies/active", json=dirty_topo, headers=hdr).status_code == 200
+
+        # 4. Reset MUST preserve custom-app-99 & its new coordinates, while wiping ALL runtime artifacts
+        rst = client.post("/api/simulation/reset", headers=hdr).json()
+        assert_clean_post_reset_state(client, rst, headers=hdr)
+        restored_custom = next((d for d in rst["topology"]["devices"] if d["id"] == "custom-app-99"), None)
+        assert restored_custom is not None
+        assert restored_custom["x"] == 777
+        assert restored_custom["y"] == 444
+
+
+def test_30_blind_soc_classroom_reset_syncs_instructor_and_trainee_ws():
+    """Verify Instructor reset in Blind SOC restores blind_active round, preserves noise config/seed, and broadcasts sanitized clean state to both WS."""
+    with TestClient(api_main.app) as client:
+        inst_hdr = {"X-Session-Id": "inst_reset_30"}
+        tr_hdr = {"X-Session-Id": "tr_reset_30"}
+
+        room_code = client.post("/api/classroom/create", json={"display_name": "Trainer 30"}, headers=inst_hdr).json()["room_code"]
+        client.post("/api/classroom/join", json={"room_code": room_code, "display_name": "Blue 30"}, headers=tr_hdr)
+
+        client.post("/api/soc/noise", json={"noise_level": "high", "seed": 123}, headers=inst_hdr)
+        client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=inst_hdr,
+        )
+        client.post("/api/soc/actions/isolate", json={"device_id": "web-dmz"}, headers=tr_hdr)
+        client.post("/api/classroom/reveal", json={"room_code": room_code}, headers=inst_hdr)
+
+        # Trainee cannot call reset
+        assert client.post("/api/simulation/reset", headers=tr_hdr).status_code == 403
+
+        tk_inst = client.post("/api/ws/ticket", headers=inst_hdr).json()["ticket"]
+        tk_tr = client.post("/api/ws/ticket", headers=tr_hdr).json()["ticket"]
+
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk_inst}") as ws_inst:
+            hello_inst = ws_inst.receive_json()
+            old_epoch = hello_inst["data"]["state_epoch"]
+
+            with client.websocket_connect(f"/ws/simulation/active?ticket={tk_tr}") as ws_tr:
+                _ = ws_tr.receive_json()
+
+                # Instructor resets classroom -> both WS receive sanitized clean round with incremented state_epoch
+                rst = client.post("/api/simulation/reset", headers=inst_hdr).json()
+                assert rst["state_epoch"] > old_epoch
+                assert rst["noise_level"] == "high"
+                assert rst["classroom"]["revealed"] is False
+                assert_clean_post_reset_state(client, rst, headers=inst_hdr, expected_min_epoch=old_epoch + 1)
+
+                inst_msg = ws_inst.receive_json()
+                tr_msg = ws_tr.receive_json()
+                assert inst_msg["data"]["state_epoch"] == rst["state_epoch"]
+                assert tr_msg["data"]["state_epoch"] == rst["state_epoch"]
+                assert tr_msg["data"]["alerts"] == []
+                assert tr_msg["data"]["classroom"]["blind_active"] is True
+                assert tr_msg["data"]["classroom"]["revealed"] is False
+                assert tr_msg["data"]["current_attack_id"] is None
+
+                # Next round starts fresh with deterministic high noise alerts & sanitized trainee alerts
+                client.post(
+                    "/api/simulation/start-attack",
+                    json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+                    headers=inst_hdr,
+                )
+                tr_next = client.get("/api/simulation/state", headers=tr_hdr).json()
+                assert len(tr_next["alerts"]) >= 2
+                assert all("is_false_positive" not in a and a["mitre_id"] is None for a in tr_next["alerts"])
+
+
+def test_31_consecutive_resets_and_isolate_unisolate_stress_idempotency():
+    """Stress sequence: attack -> isolate -> unisolate -> isolate -> chain -> reset -> reset -> attack -> reset without drift."""
+    with TestClient(api_main.app) as client:
+        hdr = {"X-Session-Id": "guest_stress_31"}
+        baseline = client.get("/api/simulation/state", headers=hdr).json()
+        init_devs = len(baseline["topology"]["devices"])
+        init_links = len(baseline["topology"]["links"])
+        init_vlans = len(baseline["topology"]["vlans"])
+
+        client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=hdr,
+        )
+        assert client.post("/api/soc/actions/isolate", json={"device_id": "dc-01"}, headers=hdr).status_code == 200
+        assert client.post("/api/soc/unisolate", json={"device_id": "dc-01"}, headers=hdr).status_code == 200
+        assert client.post("/api/soc/actions/isolate", json={"device_id": "dc-01"}, headers=hdr).status_code == 200
+        assert client.post(
+            "/api/simulation/start-chain",
+            json={"chain_id": PREBUILT_ATTACK_CHAINS[0].id, "mode": "step", "reset_first": False},
+            headers=hdr,
+        ).status_code == 200
+
+        r1 = client.post("/api/simulation/reset", headers=hdr).json()
+        r2 = client.post("/api/simulation/reset", headers=hdr).json()
+        assert r2["state_epoch"] == r1["state_epoch"] + 1
+        assert_clean_post_reset_state(client, r2, headers=hdr)
+
+        client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "ddos_volumetric", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=hdr,
+        )
+        r3 = client.post("/api/simulation/reset", headers=hdr).json()
+        assert r3["state_epoch"] > r2["state_epoch"]
+        assert_clean_post_reset_state(client, r3, headers=hdr)
+        assert len(r3["topology"]["devices"]) == init_devs
+        assert len(r3["topology"]["links"]) == init_links
+        assert len(r3["topology"]["vlans"]) == init_vlans

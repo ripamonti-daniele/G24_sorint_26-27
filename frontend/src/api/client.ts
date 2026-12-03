@@ -189,7 +189,7 @@ export const api = {
       body: JSON.stringify(topology),
     }),
   updateActiveTopology: (topology: Topology) =>
-    request<{ ok: boolean; topology: Topology }>('/api/topologies/active', {
+    request<{ ok: boolean; topology: Topology; state?: SimulationState }>('/api/topologies/active', {
       method: 'PUT',
       body: JSON.stringify(topology),
     }),
@@ -298,7 +298,7 @@ export const api = {
       body: JSON.stringify({ status, note }),
     }),
   socIsolate: (device_id: string) =>
-    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null }>(
+    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null; state?: SimulationState }>(
       '/api/soc/actions/isolate',
       {
         method: 'POST',
@@ -306,7 +306,7 @@ export const api = {
       }
     ),
   socUnisolate: (device_id: string) =>
-    request<{ ok: boolean; message: string }>('/api/soc/unisolate', {
+    request<{ ok: boolean; message: string; state?: SimulationState }>('/api/soc/unisolate', {
       method: 'POST',
       body: JSON.stringify({ device_id }),
     }),
@@ -316,7 +316,7 @@ export const api = {
     dst_cidr?: string;
     port?: string;
   }) =>
-    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null }>(
+    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null; state?: SimulationState }>(
       '/api/soc/actions/block',
       {
         method: 'POST',
@@ -324,12 +324,12 @@ export const api = {
       }
     ),
   socUnblock: (rule_id: string, firewall_id?: string) =>
-    request<{ ok: boolean; message: string }>('/api/soc/unblock-ngfw', {
+    request<{ ok: boolean; message: string; state?: SimulationState }>('/api/soc/unblock-ngfw', {
       method: 'POST',
       body: JSON.stringify({ rule_id, firewall_id }),
     }),
   socDisableAccount: (device_id: string, username: string) =>
-    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null }>(
+    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null; state?: SimulationState }>(
       '/api/soc/actions/disable-account',
       {
         method: 'POST',
@@ -337,7 +337,7 @@ export const api = {
       }
     ),
   socEnableAccount: (device_id: string, username: string) =>
-    request<{ ok: boolean; message: string }>('/api/soc/enable-account', {
+    request<{ ok: boolean; message: string; state?: SimulationState }>('/api/soc/enable-account', {
       method: 'POST',
       body: JSON.stringify({ device_id, username }),
     }),
@@ -355,7 +355,7 @@ export const api = {
       body: JSON.stringify({ action, note }),
     }),
   socScan: (target_device_id?: string | null) =>
-    request<{ ok: boolean; count: number; message: string; findings: unknown[] }>(
+    request<{ ok: boolean; count: number; message: string; findings: unknown[]; state?: SimulationState }>(
       '/api/soc/actions/scan',
       {
         method: 'POST',
@@ -363,11 +363,11 @@ export const api = {
       }
     ),
   socSoarContain: () =>
-    request<{ ok: boolean; message: string }>('/api/soc/actions/soar-contain', {
+    request<{ ok: boolean; message: string; state?: SimulationState }>('/api/soc/actions/soar-contain', {
       method: 'POST',
     }),
   socRestore: (device_id: string) =>
-    request<{ ok: boolean; message: string }>('/api/soc/actions/restore', {
+    request<{ ok: boolean; message: string; state?: SimulationState }>('/api/soc/actions/restore', {
       method: 'POST',
       body: JSON.stringify({ device_id }),
     }),
@@ -489,7 +489,11 @@ export function createSimulationSocket(
     try {
       const parsed = JSON.parse(ev.data);
       if (parsed.type === 'simulation_state' && parsed.data) {
-        onState(parsed.data as SimulationState);
+        const nextState = parsed.data as SimulationState;
+        if (parsed.state_epoch !== undefined && nextState.state_epoch === undefined) {
+          nextState.state_epoch = Number(parsed.state_epoch);
+        }
+        onState(nextState);
       }
     } catch {
       // ignore malformed messages

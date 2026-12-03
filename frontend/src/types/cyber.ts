@@ -467,6 +467,7 @@ export interface ComparisonResult {
 
 export interface SimulationState {
   simulation_id: string;
+  state_epoch?: number;
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped';
   tick: number;
   speed: number;

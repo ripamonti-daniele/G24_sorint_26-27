@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { EChartsOption } from 'echarts';
 import {
   Activity,
@@ -66,6 +66,29 @@ export const SocDefenseView: React.FC = () => {
   const alerts = simState?.alerts || [];
   const incidents = simState?.incidents || [];
   const logs = simState?.system_logs || [];
+  const stateEpoch = simState?.state_epoch ?? 0;
+
+  // Synchronize and clear transient UI state across resets / epoch transitions
+  useEffect(() => {
+    setSelectedAlerts([]);
+    setExpandedHints({});
+    setScanResultMsg(null);
+    setCmpResult(null);
+  }, [stateEpoch]);
+
+  useEffect(() => {
+    if (devices.length > 0 && !devices.some((d) => d.id === actionDeviceId)) {
+      const firstNonExt = devices.find((d) => d.device_type !== 'internet');
+      if (firstNonExt) setActionDeviceId(firstNonExt.id);
+    }
+    if (devices.length > 0 && !devices.some((d) => d.id === acctDeviceId && d.users.length > 0)) {
+      const firstWithUsers = devices.find((d) => d.users.length > 0);
+      if (firstWithUsers) {
+        setAcctDeviceId(firstWithUsers.id);
+        if (firstWithUsers.users[0]) setAcctUser(firstWithUsers.users[0].username);
+      }
+    }
+  }, [devices, actionDeviceId, acctDeviceId]);
   const currentNoise = ((simState?.noise_level || classroom?.noise_level || 'off') as
     | 'off'
     | 'low'
@@ -130,7 +153,7 @@ export const SocDefenseView: React.FC = () => {
   const handleIsolate = async (devId: string) => {
     try {
       const res = await api.socIsolate(devId);
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(
         res.collateral_damage
           ? `${res.message} ⚠ COLLATERALE: ${res.collateral_damage.summary}`
@@ -144,7 +167,7 @@ export const SocDefenseView: React.FC = () => {
   const handleUnisolate = async (devId: string) => {
     try {
       const res = await api.socUnisolate(devId);
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(res.message);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Errore rimozione isolamento');
@@ -154,7 +177,7 @@ export const SocDefenseView: React.FC = () => {
   const handleRestore = async (devId: string) => {
     try {
       const res = await api.socRestore(devId);
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(res.message);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Errore ripristino');
@@ -169,7 +192,7 @@ export const SocDefenseView: React.FC = () => {
         dst_cidr: blockDst,
         port: blockPort,
       });
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(
         res.collateral_damage
           ? `${res.message} ⚠ COLLATERALE: ${res.collateral_damage.summary}`
@@ -183,7 +206,7 @@ export const SocDefenseView: React.FC = () => {
   const handleUnblock = async (ruleId: string, firewallId: string) => {
     try {
       const res = await api.socUnblock(ruleId, firewallId);
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(res.message);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Errore rimozione regola NGFW');
@@ -193,7 +216,7 @@ export const SocDefenseView: React.FC = () => {
   const handleDisableAcct = async () => {
     try {
       const res = await api.socDisableAccount(acctDeviceId, acctUser);
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(
         res.collateral_damage
           ? `${res.message} ⚠ COLLATERALE: ${res.collateral_damage.summary}`
@@ -207,7 +230,7 @@ export const SocDefenseView: React.FC = () => {
   const handleEnableAcct = async (deviceId: string, username: string) => {
     try {
       const res = await api.socEnableAccount(deviceId, username);
-      applySimState(await api.getState());
+      applySimState(res.state ?? (await api.getState()), { forceEpoch: true });
       setToast(res.message);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Errore riabilitazione account');
@@ -473,12 +496,31 @@ export const SocDefenseView: React.FC = () => {
                         </span>
                       )}
                     </div>
-                    {ce.action_type === 'isolate' && (
+                    {(ce.action_type === 'isolate_host' || ce.action_type === 'isolate') && (
                       <button
                         onClick={() => handleUnisolate(ce.target_id)}
                         className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-200 text-[10px] font-semibold flex items-center gap-1"
                       >
                         <RotateCcw className="w-3 h-3" /> Rollback Isolamento
+                      </button>
+                    )}
+                    {ce.action_type === 'block_ngfw' && (
+                      <button
+                        onClick={() => handleUnblock(ce.target_id, 'ngfw-01')}
+                        className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-200 text-[10px] font-semibold flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Rimuovi Regola NGFW
+                      </button>
+                    )}
+                    {ce.action_type === 'disable_account' && ce.target_id.includes(':') && (
+                      <button
+                        onClick={() => {
+                          const [devId, ...uParts] = ce.target_id.split(':');
+                          void handleEnableAcct(devId, uParts.join(':'));
+                        }}
+                        className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-200 text-[10px] font-semibold flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Riabilita Account
                       </button>
                     )}
                   </div>

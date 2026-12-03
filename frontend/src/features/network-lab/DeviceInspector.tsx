@@ -138,9 +138,11 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
 
   const handleSocIsolateOrRestore = async () => {
     try {
+      let nextState = null;
       if (device.status === 'isolated') {
         const res = await api.socUnisolate(device.id);
         setToast(res.message);
+        nextState = res.state ?? null;
       } else {
         const res = await api.socIsolate(device.id);
         setToast(
@@ -148,8 +150,9 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
             ? `${res.message} ⚠ Danno collaterale su ${res.collateral_damage.affected_device_ids.length} workload`
             : res.message
         );
+        nextState = res.state ?? null;
       }
-      applySimState(await api.getState());
+      applySimState(nextState ?? (await api.getState()), { forceEpoch: true });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Errore azione SOC');
     }
