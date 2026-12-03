@@ -617,7 +617,8 @@ export type ActiveTab =
   | 'simulator'
   | 'soc'
   | 'academy'
-  | 'risk';
+  | 'risk'
+  | 'tutorial';
 
 export interface AuthUser {
   id: string;

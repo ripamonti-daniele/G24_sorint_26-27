@@ -87,9 +87,9 @@ docker compose up --build
 
 ---
 
-## Esecuzione Test Automatici (TEST 1 – TEST 26)
+## Esecuzione Test Automatici (TEST 1 – TEST 32)
 
 ```powershell
 python -m pytest backend/tests/test_cyber_range_e2e.py -v
 ```
-Copre tutti i 12 casi obbligatori della specifica più CRUD custom chain, ticket WebSocket monouso, pool autenticati/ospiti separati, rate limiting proxy-aware (`RATE_LIMIT_SCALE`), `ENABLE_DOCS`, modalità aula **Blind SOC** anti-spoiler + Debriefing Scorecard, Alert Fatigue deterministico + triage TP/FP, danni collaterali reversibili, export report `.json`/`.md` e sincronizzazione WS live Instructor↔Trainee.
+Copre tutti i 12 casi obbligatori della specifica più CRUD custom chain, ticket WebSocket monouso, pool autenticati/ospiti separati, rate limiting proxy-aware (`RATE_LIMIT_SCALE`), `ENABLE_DOCS`, modalità aula **Blind SOC** anti-spoiler + Debriefing Scorecard, Alert Fatigue deterministico + triage TP/FP, danni collaterali reversibili, export report `.json`/`.md`, Reset Atomico con `state_epoch`, pagina Tutorial Interattivo v3.1 (`tutorial_enabled`) e sincronizzazione WS live Instructor↔Trainee.

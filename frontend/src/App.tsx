@@ -21,6 +21,9 @@ const AcademyView = lazy(() =>
 const RiskAnalysisView = lazy(() =>
   import('./features/risk/RiskAnalysisView').then((m) => ({ default: m.RiskAnalysisView }))
 );
+const TutorialView = lazy(() =>
+  import('./features/tutorial/TutorialView').then((m) => ({ default: m.TutorialView }))
+);
 
 const ViewLoader: React.FC = () => (
   <div className="flex flex-col items-center justify-center h-full min-h-[240px] gap-3 text-sm text-cyan-400 font-mono bg-[#060b14]">
@@ -62,6 +65,7 @@ export function App() {
           {activeTab === 'soc' && <SocDefenseView />}
           {activeTab === 'academy' && <AcademyView />}
           {activeTab === 'risk' && <RiskAnalysisView />}
+          {activeTab === 'tutorial' && <TutorialView />}
         </Suspense>
       )}
     </SidebarLayout>

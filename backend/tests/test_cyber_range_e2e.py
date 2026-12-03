@@ -1,5 +1,5 @@
 """
-Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 31)
+Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 32)
 """
 from __future__ import annotations
 import os
@@ -1070,10 +1070,10 @@ def test_25_classroom_rate_limit_scale_and_export_report(monkeypatch):
     monkeypatch.setenv("RATE_LIMIT_SCALE", "4.0")
     with TestClient(api_main.app) as client:
         health = client.get("/api/health").json()
-        assert health["version"] == "3.0.0"
+        assert health["version"] == "3.1.0"
         assert health["rate_limit_scale"] == 4.0
-        assert client.get("/api/public/overview").json()["version"] == "3.0.0"
-        assert "v3.0" in client.get("/about").text
+        assert client.get("/api/public/overview").json()["version"] == "3.1.0"
+        assert "v3.1" in client.get("/about").text
 
         # With RATE_LIMIT_SCALE=4.0, /api/ws/ticket scales from 30 -> 120 req/60s from the same classroom NAT IP
         nat_hdr = {"X-Session-Id": "guest_nat_lab_25", "X-Forwarded-For": "198.51.100.250"}
@@ -1479,3 +1479,25 @@ def test_31_consecutive_resets_and_isolate_unisolate_stress_idempotency():
         assert len(r3["topology"]["devices"]) == init_devs
         assert len(r3["topology"]["links"]) == init_links
         assert len(r3["topology"]["vlans"]) == init_vlans
+
+
+def test_32_v31_public_overview_and_about_tutorial_guide():
+    """Verify v3.1.0 version metadata, tutorial_enabled flag on /api/public/overview, and Quickstart guide on /about."""
+    with TestClient(api_main.app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["version"] == "3.1.0"
+
+        overview = client.get("/api/public/overview")
+        assert overview.status_code == 200
+        pub = overview.json()
+        assert pub["version"] == "3.1.0"
+        assert pub["tutorial_enabled"] is True
+        assert any(m["id"] == "tutorial" for m in pub["modules"])
+
+        about = client.get("/about")
+        assert about.status_code == 200
+        html = about.text
+        assert "v3.1" in html
+        assert "Come Iniziare in 60 Secondi (Quickstart)" in html
+        assert "Guida &amp; Tutorial Interattivo" in html

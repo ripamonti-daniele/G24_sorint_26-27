@@ -21,7 +21,7 @@ Progetto/
 │   │   │   └── schemas.py               # Modelli Pydantic v2
 │   │   ├── topologies/sorint_msp.py     # Topologia preconfigurata MSP (13 zone, 10 VLAN, 36 dispositivi + Internet)
 │   │   └── engines/classroom_engine.py  # Blind SOC ClassroomManager, anti-spoiler, scorecard & report export
-│   ├── tests/test_cyber_range_e2e.py    # Suite E2E certificata (TEST 1 – TEST 26)
+│   ├── tests/test_cyber_range_e2e.py    # Suite E2E certificata (TEST 1 – TEST 32)
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/
@@ -34,7 +34,8 @@ Progetto/
 │   │   │   ├── simulator/               # Sezione C: 89 Attacchi + Chain Builder
 │   │   │   ├── soc/                     # Sezione D: SOC Console + 16 Difese + A/B
 │   │   │   ├── academy/                 # Sezione E: 14 Moduli + Drill + Quiz
-│   │   │   └── risk/                    # Sezione F: Risk & Monte Carlo Analytics
+│   │   │   ├── risk/                    # Sezione F: Risk & Monte Carlo Analytics
+│   │   │   └── tutorial/                # Sezione G (v3.1): Tutorial Interattivo, 4 Missioni & Guida Blind SOC
 │   │   ├── store/useCyberStore.ts       # Store Zustand sincronizzato via WS
 │   │   └── types/cyber.ts               # Tipi TypeScript allineati agli schemi Pydantic
 │   ├── Dockerfile

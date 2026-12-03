@@ -1034,7 +1034,7 @@ def health() -> Dict[str, Any]:
     default_ctx = rt.guest_sessions.get("default")
     return {
         "status": "ok",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "database": "postgresql" if rt.repo._use_postgres else "sqlite",
         "require_auth": _require_auth_enabled(),
         "docs_enabled": _docs_enabled(),
@@ -1065,8 +1065,9 @@ def public_overview() -> Dict[str, Any]:
         links["api_docs"] = "/docs"
     return {
         "platform": "Enterprise Cyber Range — SORINT.lab MSP Simulation Platform",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "docs_enabled": docs_on,
+        "tutorial_enabled": True,
         "description": (
             "Piattaforma interattiva didattica e tecnica per modellare infrastrutture Managed IT Services "
             "multi-tenant (SORINT.lab model), simulare catene di attacco informatico e condurre esercitazioni Blind SOC."
@@ -1083,6 +1084,7 @@ def public_overview() -> Dict[str, Any]:
             {"id": "soc-defense", "name": "SOC & Defense Center", "summary": f"Alert triage TP/FP, Alert Fatigue configurabile, contenimento reversibile con danni collaterali, modalità aula Blind SOC e {len(ref_topo.defenses)} controlli difesa."},
             {"id": "academy", "name": "Cybersecurity Academy", "summary": "Moduli guidati, drill investigativi interattivi su topologia reale e quiz con storico."},
             {"id": "risk-impact", "name": "Risk & Impact Analysis", "summary": "Valutazione esecutiva esposizione multi-tenant, SLA Tenant, costi collaterali, Monte Carlo 1.000 run ed export Debriefing Report."},
+            {"id": "tutorial", "name": "Guida & Tutorial Interattivo", "summary": "Checklist onboarding 5 minuti, 4 missioni pratiche guidate, mappa 10 VLAN MSP, azioni/rollback SOC e modalità adattiva Blind SOC Trainee."},
         ],
         "counts": {
             "device_templates": len(DEVICE_CATALOG),
@@ -1140,8 +1142,8 @@ def about_page() -> HTMLResponse:
   <title>Enterprise Cyber Range — Panoramica Piattaforma (SORINT.lab MSP Model)</title>
   <meta name="description" content="Panoramica tecnica pubblica di Enterprise Cyber Range: simulatore infrastrutture MSP multi-tenant, Blind SOC d'aula, Alert Fatigue, Network Lab L2/L3 e SOC/SOAR Defense Center." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Enterprise Cyber Range v3.0 — SORINT.lab MSP Simulation Platform" />
-  <meta property="og:description" content="Piattaforma interattiva multi-tenant con modalità Blind SOC d'aula, Alert Fatigue, danni collaterali reversibili ed export Debriefing." />
+  <meta property="og:title" content="Enterprise Cyber Range v3.1 — SORINT.lab MSP Simulation Platform" />
+  <meta property="og:description" content="Piattaforma interattiva multi-tenant con Guida Interattiva integrata, modalità Blind SOC d'aula, Alert Fatigue, danni collaterali reversibili ed export Debriefing." />
   <style>
     :root {{ color-scheme: dark; }}
     body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #020617; color: #e2e8f0; line-height: 1.6; }}
@@ -1170,7 +1172,7 @@ def about_page() -> HTMLResponse:
       <div>
         <span class="badge">SORINT.lab Reference Model</span>
         <span class="badge">MSP Multi-Tenant Simulation</span>
-        <span class="badge">Security-Hardened v3.0 — Blind SOC &amp; Classroom Edition</span>
+        <span class="badge">Security-Hardened v3.1 — Interactive Guide &amp; Blind SOC Edition</span>
       </div>
       <h1>Enterprise Cyber Range — MSP Simulation Platform</h1>
       <p>Piattaforma interattiva per progettare topologie aziendali realistiche, simulare kill chain MITRE ATT&amp;CK con prerequisiti tecnici reali L2/L3/VLAN/Firewall ed eseguire esercitazioni Blind SOC d'aula con Alert Fatigue e analisi danni collaterali.</p>
@@ -1190,7 +1192,18 @@ def about_page() -> HTMLResponse:
         <div class="card"><h3>4. SOC &amp; Defense Center</h3><p>Correlazione alert SIEM, triage TP/FP con Alert Fatigue configurabile, isolamento e rollback reversibile con calcolo danni collaterali, containment SOAR e Blind SOC Debriefing.</p></div>
         <div class="card"><h3>5. Cybersecurity Academy</h3><p>Moduli formativi su multi-tenancy MSP, Kill Chain e Zero Trust con drill investigativi e quiz valutati.</p></div>
         <div class="card"><h3>6. Risk &amp; Impact Analysis</h3><p>Analisi impatto finanziario stimato, stato SLA multi-tenant, costi da contenimento errato, Monte Carlo ed export Report Markdown/JSON.</p></div>
+        <div class="card"><h3>7. Guida &amp; Tutorial Interattivo</h3><p>Onboarding "Primi 5 Minuti", 4 missioni pratiche hands-on, mappa delle 10 VLAN, guida al rollback SOC e vista difensiva dedicata per Trainee Blind SOC.</p></div>
       </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>Come Iniziare in 60 Secondi (Quickstart)</h2>
+      <ol>
+        <li><strong>Apri la SPA e segui la Guida Interattiva</strong>: accedi come Ospite o con Account Cloud Sync e apri <em>Guida &amp; Tutorial</em> dalla barra laterale (o pulsante <code>? Guida</code> in alto).</li>
+        <li><strong>Esplora le 10 VLAN nel Network Lab</strong>: ispeziona i 36 dispositivi e verifica i percorsi L2/L3 con <em>Test Raggiungibilità</em>.</li>
+        <li><strong>Simula &amp; Contieni in tempo reale</strong>: lancia un attacco o una Attack Chain sul preset baseline, gestisci alert FP/TP nella <em>SOC Console</em> ed evita danni collaterali su nodi core condivisi.</li>
+        <li><strong>Confronta, Resetta o Avvia un’Aula Blind SOC</strong>: verifica il risparmio su preset Hardened, usa <em>Reset Atomico</em> oppure crea una stanza condivisa <code>SRN-XXXX</code> per l’aula.</li>
+      </ol>
     </section>
 
     <section>

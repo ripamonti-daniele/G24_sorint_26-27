@@ -1,12 +1,14 @@
-import React, { lazy, Suspense, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
   BookOpen,
   Cloud,
+  Compass,
   Crosshair,
   Eye,
   GraduationCap,
+  HelpCircle,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -38,6 +40,7 @@ const NAV_ITEMS: { id: ActiveTab; label: string; sub: string; icon: React.Compon
   { id: 'soc', label: 'SOC & Defense Center', sub: 'SIEM, SOAR & A/B', icon: ShieldAlert },
   { id: 'academy', label: 'Cybersecurity Academy', sub: '14 Moduli, Drill & Quiz', icon: BookOpen },
   { id: 'risk', label: 'Risk & Impact Analysis', sub: 'RTO, Costi & Monte Carlo', icon: BarChart3 },
+  { id: 'tutorial', label: 'Guida & Tutorial', sub: 'Primi 5 Min & Missioni', icon: Compass },
 ];
 
 export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -67,6 +70,43 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
   } = useCyberStore();
 
   const [showClassroom, setShowClassroom] = useState(false);
+  const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ecr_onboarding_dismissed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [tutorialDoneCount, setTutorialDoneCount] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('ecr_tutorial_progress_v1');
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.length : 0;
+    } catch {
+      return 0;
+    }
+  });
+
+  useEffect(() => {
+    const onProgress = (ev: Event) => {
+      const detail = (ev as CustomEvent<number>).detail;
+      if (typeof detail === 'number') {
+        setTutorialDoneCount(detail);
+      }
+    };
+    window.addEventListener('ecr-tutorial-progress', onProgress);
+    return () => window.removeEventListener('ecr-tutorial-progress', onProgress);
+  }, []);
+
+  const dismissWelcomeBanner = () => {
+    setWelcomeDismissed(true);
+    try {
+      localStorage.setItem('ecr_onboarding_dismissed', 'true');
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const isInRoom = Boolean(classroom && classroom.role !== 'solo' && classroom.room_code);
   const isBlindTrainee = Boolean(classroom?.role === 'trainee' && !classroom.revealed);
@@ -152,6 +192,11 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
                   {item.id === 'soc' && openAlerts > 0 && (
                     <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-red-500/20 text-red-400 border border-red-500/40">
                       {openAlerts}
+                    </span>
+                  )}
+                  {item.id === 'tutorial' && !isBlindTrainee && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">
+                      {tutorialDoneCount}/6
                     </span>
                   )}
                 </button>
@@ -401,6 +446,19 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
               </button>
             )}
 
+            <button
+              onClick={() => setActiveTab('tutorial')}
+              className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition ${
+                activeTab === 'tutorial'
+                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
+              }`}
+              title="Apri Guida & Tutorial Interattivo"
+            >
+              <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="hidden sm:inline">Guida</span>
+            </button>
+
             <div
               className={`flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-mono border ${
                 wsConnected
@@ -413,6 +471,37 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
             </div>
           </div>
         </header>
+
+        {/* First-Visit Compact Onboarding Banner (never shown to Blind SOC Trainees) */}
+        {!welcomeDismissed && !isBlindTrainee && activeTab !== 'tutorial' && (
+          <div className="px-4 pt-2 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-lg bg-gradient-to-r from-cyan-950/60 via-slate-900/90 to-indigo-950/40 border border-cyan-500/35 text-xs">
+              <div className="flex items-center gap-2 text-slate-200">
+                <Compass className="w-4 h-4 text-cyan-400 shrink-0" />
+                <span>
+                  <strong className="text-white">Prima volta su Enterprise Cyber Range?</strong> Segui il percorso interattivo in 5 minuti tra Rete MSP, Attacchi e SOC Console.
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => {
+                    dismissWelcomeBanner();
+                    setActiveTab('tutorial');
+                  }}
+                  className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-[11px]"
+                >
+                  Apri Tutorial (5 min)
+                </button>
+                <button
+                  onClick={dismissWelcomeBanner}
+                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px]"
+                >
+                  Nascondi
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Notifications */}
         {(toast || error) && (
