@@ -1,14 +1,14 @@
-import React, { lazy, Suspense, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   BookOpen,
+  ChevronDown,
   Cloud,
   Compass,
   Crosshair,
   Eye,
   GraduationCap,
-  HelpCircle,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -19,6 +19,8 @@ import {
   RotateCcw,
   Shield,
   ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
   StepForward,
   User,
   Users,
@@ -33,18 +35,68 @@ const ClassroomModal = lazy(() =>
   import('./ClassroomModal').then((m) => ({ default: m.ClassroomModal }))
 );
 
-const NAV_ITEMS: { id: ActiveTab; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: 'dashboard', label: 'Dashboard', sub: 'Panoramica Live', icon: LayoutDashboard },
-  { id: 'network-lab', label: 'Enterprise Network Lab', sub: 'Editor Topologia L2/L3', icon: Network },
-  { id: 'simulator', label: 'Cyber Attack Simulator', sub: '89 Attacchi & Chain', icon: Crosshair },
-  { id: 'soc', label: 'SOC & Defense Center', sub: 'SIEM, SOAR & A/B', icon: ShieldAlert },
-  { id: 'academy', label: 'Cybersecurity Academy', sub: '14 Moduli, Drill & Quiz', icon: BookOpen },
-  { id: 'risk', label: 'Risk & Impact Analysis', sub: 'RTO, Costi & Monte Carlo', icon: BarChart3 },
-  { id: 'tutorial', label: 'Guida & Tutorial', sub: 'Primi 5 Min & Missioni', icon: Compass },
+const NAV_ITEMS: {
+  id: ActiveTab;
+  label: string;
+  title: string;
+  subtitle: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  {
+    id: 'dashboard',
+    label: 'Panoramica',
+    title: 'Panoramica Infrastruttura & Rischio',
+    subtitle: 'Monitora salute dei tenant MSP, nodi colpiti, alert SOC e impatto economico.',
+    icon: LayoutDashboard,
+  },
+  {
+    id: 'network-lab',
+    label: 'Mappa Rete',
+    title: 'Mappa Rete MSP & Topology Lab',
+    subtitle: 'Esplora dispositivi, VLAN, collegamenti L2/L3 e configura regole di sicurezza.',
+    icon: Network,
+  },
+  {
+    id: 'simulator',
+    label: 'Simula Attacco',
+    title: 'Cyber Attack Simulator',
+    subtitle: 'Avvia scenari guidati o attacchi dal catalogo e osserva ogni step in tempo reale.',
+    icon: Crosshair,
+  },
+  {
+    id: 'soc',
+    label: 'Difesa & SOC',
+    title: 'SOC & Defense Center',
+    subtitle: 'Gestisci gli alert, imposta la postura difensiva con gli slider e contieni gli host.',
+    icon: ShieldAlert,
+  },
+  {
+    id: 'risk',
+    label: 'Rischio',
+    title: 'Analisi Rischio & Impatto Business',
+    subtitle: 'Valuta costi stimati, rispetto SLA dei tenant e simulazioni Monte Carlo.',
+    icon: BarChart3,
+  },
+  {
+    id: 'academy',
+    label: 'Academy',
+    title: 'Cybersecurity Academy',
+    subtitle: 'Studia i 14 moduli tecnici, esercitati nei drill SOC e verifica con i quiz.',
+    icon: BookOpen,
+  },
+  {
+    id: 'tutorial',
+    label: 'Guida',
+    title: 'Guida & Tutorial Interattivo',
+    subtitle: 'Percorso rapido Primi 5 Minuti, missioni pratiche e mappa VLAN SORINT.lab.',
+    icon: Compass,
+  },
 ];
 
 export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
+    uiMode,
+    setUiMode,
     activeTab,
     setActiveTab,
     wsConnected,
@@ -70,6 +122,9 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
   } = useCyberStore();
 
   const [showClassroom, setShowClassroom] = useState(false);
+  const [showStatusMenu, setShowStatusMenu] = useState(false);
+  const statusMenuRef = useRef<HTMLDivElement | null>(null);
+
   const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('ecr_onboarding_dismissed') === 'true';
@@ -77,27 +132,17 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
       return false;
     }
   });
-  const [tutorialDoneCount, setTutorialDoneCount] = useState<number>(() => {
-    try {
-      const raw = localStorage.getItem('ecr_tutorial_progress_v1');
-      if (!raw) return 0;
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.length : 0;
-    } catch {
-      return 0;
-    }
-  });
 
   useEffect(() => {
-    const onProgress = (ev: Event) => {
-      const detail = (ev as CustomEvent<number>).detail;
-      if (typeof detail === 'number') {
-        setTutorialDoneCount(detail);
+    if (!showStatusMenu) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (statusMenuRef.current && !statusMenuRef.current.contains(ev.target as Node)) {
+        setShowStatusMenu(false);
       }
     };
-    window.addEventListener('ecr-tutorial-progress', onProgress);
-    return () => window.removeEventListener('ecr-tutorial-progress', onProgress);
-  }, []);
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [showStatusMenu]);
 
   const dismissWelcomeBanner = () => {
     setWelcomeDismissed(true);
@@ -119,6 +164,14 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
     ? NAV_ITEMS.filter((item) => item.id !== 'simulator')
     : NAV_ITEMS;
 
+  const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+  const headerSubtitle =
+    isBlindTrainee && activeTab === 'dashboard'
+      ? 'Modalità Blind SOC attiva: monitora l’incidente live e intervieni dalla SOC Console.'
+      : isBlindTrainee && activeTab === 'soc'
+      ? 'Analizza la coda alert, distingue falsi positivi e isola gli host senza danni collaterali.'
+      : currentNav.subtitle;
+
   const handleQuickReset = async () => {
     await resetSimulation();
   };
@@ -128,7 +181,7 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
       const st = await api.stepSimulation();
       applySimState(st);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Errore step');
+      setError(e instanceof Error ? e.message : 'Errore avanzamento tick');
     }
   };
 
@@ -140,37 +193,34 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
         applySimState(await api.playSimulation());
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Errore controllo riproduzione');
+      setError(e instanceof Error ? e.message : 'Errore controllo simulazione');
     }
   };
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#060b14] text-slate-100">
       {/* Sidebar */}
-      <aside className="w-64 shrink-0 border-r border-slate-800/80 bg-[#080f1c] flex flex-col justify-between">
-        <div>
+      <aside className="w-64 lg:w-72 shrink-0 border-r border-slate-800/80 bg-[#080f1c] flex flex-col justify-between">
+        <div className="overflow-y-auto">
           {/* Brand Header */}
-          <div className="px-4 py-4 border-b border-slate-800/80">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cyan-500/25 to-blue-600/30 border border-cyan-500/40 flex items-center justify-center">
+          <div className="px-5 py-5 border-b border-slate-800/80">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/25 to-blue-600/30 border border-cyan-500/40 flex items-center justify-center shrink-0">
                 <Shield className="w-5 h-5 text-cyan-400" />
               </div>
-              <div>
-                <div className="text-sm font-bold tracking-wide text-white leading-tight">
+              <div className="min-w-0">
+                <div className="text-sm font-bold tracking-wide text-white leading-snug truncate">
                   ENTERPRISE CYBER RANGE
                 </div>
-                <div className="text-[11px] font-mono text-cyan-400/90">
-                  SORINT.lab MSP Simulator
+                <div className="text-xs font-mono text-cyan-400">
+                  SORINT.lab MSP Platform
                 </div>
               </div>
-            </div>
-            <div className="mt-2.5 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[10px] text-slate-400">
-              Ambiente Lab Sintetico • Zero Payload Reali
             </div>
           </div>
 
-          {/* Navigation */}
-          <nav className="p-2.5 space-y-1">
+          {/* Primary Navigation */}
+          <nav className="p-3 space-y-1.5" aria-label="Navigazione principale">
             {visibleNavItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
@@ -178,25 +228,23 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
                 <button
                   key={item.id}
                   onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-all border ${
+                  className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-left text-sm font-medium transition-all border ${
                     isActive
-                      ? 'bg-cyan-500/10 border-cyan-500/40 text-white shadow-sm shadow-cyan-950/40'
-                      : 'border-transparent text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                      ? 'bg-cyan-500/15 border-cyan-500/45 text-white shadow-sm shadow-cyan-950/40'
+                      : 'border-transparent text-slate-300 hover:bg-slate-800/60 hover:text-white'
                   }`}
                 >
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-cyan-400' : 'text-slate-400'}`} />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold truncate">{item.label}</div>
-                    <div className="text-[10px] text-slate-500 truncate">{item.sub}</div>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Icon
+                      className={`w-5 h-5 shrink-0 ${
+                        isActive ? 'text-cyan-400' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
                   </div>
                   {item.id === 'soc' && openAlerts > 0 && (
-                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-red-500/20 text-red-400 border border-red-500/40">
+                    <span className="px-2 py-0.5 text-xs font-bold font-mono rounded-full bg-red-500/20 text-red-300 border border-red-500/40 shrink-0">
                       {openAlerts}
-                    </span>
-                  )}
-                  {item.id === 'tutorial' && !isBlindTrainee && (
-                    <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">
-                      {tutorialDoneCount}/6
                     </span>
                   )}
                 </button>
@@ -204,100 +252,95 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
             })}
           </nav>
 
-          {/* Blind SOC Classroom Trigger */}
-          <div className="px-2.5 pb-2">
+          {/* Classroom Quick Card */}
+          <div className="px-3 pb-3 pt-1">
             <button
               onClick={() => setShowClassroom(true)}
-              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-left transition ${
+              className={`w-full flex items-center justify-between gap-2.5 px-4 py-3 rounded-xl border text-left transition ${
                 isBlindTrainee
-                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 hover:bg-amber-500/20'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-100 hover:bg-amber-500/20'
                   : isInRoom
-                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/20'
-                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-100 hover:bg-cyan-500/20'
+                  : 'bg-slate-900/90 border-slate-800 text-slate-200 hover:border-slate-700 hover:text-white'
               }`}
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <GraduationCap className="w-4 h-4 shrink-0 text-cyan-400" />
+              <div className="flex items-center gap-3 min-w-0">
+                <GraduationCap className="w-5 h-5 shrink-0 text-cyan-400" />
                 <div className="min-w-0">
-                  <div className="text-[11px] font-semibold truncate">
-                    {isInRoom ? `Aula ${classroom?.room_code}` : 'Modalità Aula (Blind SOC)'}
+                  <div className="text-sm font-semibold truncate">
+                    {isInRoom ? `Aula ${classroom?.room_code}` : 'Aula Blind SOC'}
                   </div>
-                  <div className="text-[9px] text-slate-400 truncate">
+                  <div className="text-xs text-slate-300 truncate">
                     {isBlindTrainee
-                      ? 'Trainee • Vista Difensiva Blind'
+                      ? 'Trainee • Blind Mode'
                       : isInstructor
                       ? `Instructor • ${classroom?.trainees?.length ?? 0} trainee`
                       : classroom?.revealed
                       ? 'Debriefing Sbloccato'
-                      : 'Crea / Entra in stanza condivisa'}
+                      : 'Crea o entra in aula'}
                   </div>
                 </div>
               </div>
-              <Users className="w-3.5 h-3.5 shrink-0 opacity-75" />
+              <Users className="w-4 h-4 shrink-0 opacity-80" />
             </button>
           </div>
         </div>
 
-        {/* Bottom Live Posture Mini Summary */}
-        <div className="p-3 border-t border-slate-800/80 space-y-2.5 bg-[#070c17]">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-slate-400">Posture Difensiva</span>
-            <span className="font-mono font-semibold text-cyan-400">
-              {dashboard?.defense_posture_pct ?? 0}%
-            </span>
-          </div>
-          <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-            <div
-              className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-300"
-              style={{ width: `${dashboard?.defense_posture_pct ?? 0}%` }}
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-1.5 text-[10px]">
-            <div className="px-2 py-1 rounded bg-slate-900/90 border border-slate-800">
-              <div className="text-slate-500">Difese Attive</div>
-              <div className="font-mono font-bold text-emerald-400">
-                {dashboard?.enabled_defenses ?? 0}/{dashboard?.total_defenses ?? 16}
-              </div>
+        {/* Bottom Posture & Account Card */}
+        <div className="p-4 border-t border-slate-800/80 space-y-3.5 bg-[#070c17]">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-300 font-medium">Postura Difensiva</span>
+              <span className="font-mono font-bold text-cyan-300">
+                {dashboard?.defense_posture_pct ?? 0}%
+              </span>
             </div>
-            <div className="px-2 py-1 rounded bg-slate-900/90 border border-slate-800">
-              <div className="text-slate-500">Compromessi</div>
-              <div className={`font-mono font-bold ${compromised > 0 ? 'text-red-400' : 'text-slate-300'}`}>
-                {compromised} nodi
-              </div>
+            <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-300"
+                style={{ width: `${dashboard?.defense_posture_pct ?? 0}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-xs pt-0.5">
+              <span className="text-slate-400">
+                Difese: <strong className="text-emerald-300">{dashboard?.enabled_defenses ?? 0}/{dashboard?.total_defenses ?? 16}</strong>
+              </span>
+              <span className={compromised > 0 ? 'text-red-300 font-semibold' : 'text-slate-300'}>
+                {compromised} colpiti
+              </span>
             </div>
           </div>
 
-          {/* Account & Cloud Sync Footer */}
-          <div className="pt-2 border-t border-slate-800/80 space-y-2">
+          <div className="pt-3 border-t border-slate-800/80 space-y-2.5">
             {user ? (
               <>
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center shrink-0">
-                      <User className="w-3.5 h-3.5 text-cyan-300" />
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center shrink-0">
+                      <User className="w-4 h-4 text-cyan-300" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-[11px] font-bold text-white truncate">{user.full_name}</div>
-                      <div className="text-[9px] text-slate-400 truncate">{user.role}</div>
+                      <div className="text-xs font-bold text-white truncate">{user.full_name}</div>
+                      <div className="text-xs text-slate-400 truncate">{user.role}</div>
                     </div>
                   </div>
                   <button
                     onClick={logoutUser}
                     title="Disconnetti"
-                    className="p-1.5 rounded bg-slate-900 hover:bg-red-500/20 border border-slate-800 hover:border-red-500/40 text-slate-400 hover:text-red-300"
+                    className="p-2 rounded-lg bg-slate-900 hover:bg-red-500/20 border border-slate-800 hover:border-red-500/40 text-slate-300 hover:text-red-300 transition"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
+                    <LogOut className="w-4 h-4" />
                   </button>
                 </div>
                 <button
                   onClick={() => syncNow(false)}
                   disabled={syncing}
-                  className="w-full py-1.5 px-2 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-[10px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5"
+                  className="w-full py-2 px-3 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/35 text-xs font-semibold text-cyan-200 flex items-center justify-center gap-2 transition"
                 >
                   {syncing ? (
-                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Cloud className="w-3 h-3" />
+                    <Cloud className="w-3.5 h-3.5" />
                   )}
                   <span>
                     {syncing
@@ -311,9 +354,9 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
             ) : (
               <button
                 onClick={openAuthScreen}
-                className="w-full py-2 px-2.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5"
+                className="w-full py-2.5 px-3 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center justify-center gap-2 transition"
               >
-                <LogIn className="w-3.5 h-3.5" /> Accedi / Crea Account
+                <LogIn className="w-4 h-4" /> Accedi / Account
               </button>
             )}
           </div>
@@ -322,179 +365,262 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* Top Telemetry Bar */}
-        <header className="h-14 shrink-0 border-b border-slate-800/80 bg-[#09101f] px-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 text-xs">
-              <Activity className="w-3.5 h-3.5 text-cyan-400" />
-              <span className="text-slate-400 hidden sm:inline">Topologia:</span>
-              <span className="font-semibold text-slate-200 truncate max-w-[230px]">
-                {simState?.topology.name || 'Caricamento...'}
-              </span>
+        {/* Clean Essential Topbar (Left: Title + 1-line subtitle, Right: 4 crisp controls) */}
+        <header className="min-h-[68px] shrink-0 border-b border-slate-800/80 bg-[#09101f] px-5 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h1 className="text-lg font-bold text-white leading-snug truncate">
+              {currentNav.title}
+            </h1>
+            <p className="text-xs text-slate-300 truncate max-w-2xl">
+              {headerSubtitle}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {/* Control 1: Simulation Status + Secondary Controls Popover */}
+            <div className="relative" ref={statusMenuRef}>
+              <button
+                type="button"
+                onClick={() => setShowStatusMenu((v) => !v)}
+                className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-slate-100 transition"
+                title="Stato simulazione, preset rete e controlli rapidi"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    wsConnected ? 'bg-emerald-400' : 'bg-red-400'
+                  }`}
+                />
+                <span className="font-mono font-semibold text-cyan-300">
+                  Tick {simState?.tick ?? 0}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span className="capitalize text-slate-200">
+                  {simState?.status || 'idle'}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+
+              {showStatusMenu && (
+                <div className="absolute right-0 mt-2 w-80 rounded-2xl bg-[#0b1324] border border-slate-700 shadow-2xl p-4 z-50 space-y-4 text-xs">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                    <div className="flex items-center gap-2 text-slate-200 font-semibold">
+                      <Activity className="w-4 h-4 text-cyan-400" />
+                      <span className="truncate max-w-[175px]">
+                        {simState?.topology.name || 'SORINT.lab MSP'}
+                      </span>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-mono flex items-center gap-1 border ${
+                        wsConnected
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : 'bg-red-500/15 text-red-300 border-red-500/35'
+                      }`}
+                    >
+                      {wsConnected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+                      {wsConnected ? 'WS Live' : 'Offline'}
+                    </span>
+                  </div>
+
+                  {!isBlindTrainee && (
+                    <div className="space-y-2">
+                      <div className="font-semibold text-slate-300">Preset Topologia Veloce</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          onClick={() => {
+                            void loadPreset('default');
+                            setShowStatusMenu(false);
+                          }}
+                          className={`px-3 py-2 rounded-lg border font-semibold transition ${
+                            simState?.topology.id === 'sorint-msp-default'
+                              ? 'bg-amber-500/20 text-amber-200 border-amber-500/45'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          Lab Baseline
+                        </button>
+                        <button
+                          onClick={() => {
+                            void loadPreset('protected');
+                            setShowStatusMenu(false);
+                          }}
+                          className={`px-3 py-2 rounded-lg border font-semibold transition ${
+                            simState?.topology.id === 'sorint-msp-protected'
+                              ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/45'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          Hardened MSP
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {!isBlindTrainee && (simState?.pending_steps ?? 0) > 0 && (
+                    <div className="space-y-2">
+                      <div className="font-semibold text-slate-300">Controllo Simulazione Live</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          onClick={handlePlayPause}
+                          className="px-3 py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-semibold flex items-center justify-center gap-1.5"
+                        >
+                          {simState?.status === 'running' ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5" /> Pausa
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5" /> Riprendi
+                            </>
+                          )}
+                        </button>
+                        <button
+                          onClick={handleQuickStep}
+                          className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold flex items-center justify-center gap-1.5"
+                        >
+                          <StepForward className="w-3.5 h-3.5" /> +1 Step
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {isInstructor && !classroom?.revealed && (
+                    <button
+                      onClick={() => {
+                        void revealRoom();
+                        setShowStatusMenu(false);
+                      }}
+                      className="w-full py-2 px-3 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 font-semibold flex items-center justify-center gap-2"
+                    >
+                      <Eye className="w-4 h-4" /> Rivela Debriefing ({classroom?.room_code})
+                    </button>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-slate-300">
+                    <span>Ambiente Lab Sintetico</span>
+                    <button
+                      onClick={() => {
+                        setActiveTab('tutorial');
+                        setShowStatusMenu(false);
+                      }}
+                      className="text-cyan-300 hover:underline font-semibold"
+                    >
+                      Apri Guida →
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
+            {/* Control 2: Two-state Pill Selector (Semplificata | Esperta) */}
+            <div
+              className="flex items-center bg-slate-900 p-1 rounded-xl border border-slate-700/80"
+              role="group"
+              aria-label="Modalità interfaccia"
+            >
+              <button
+                type="button"
+                onClick={() => setUiMode('guided')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  uiMode === 'guided'
+                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/45'
+                    : 'text-slate-300 hover:text-white border border-transparent'
+                }`}
+                title="Vista Semplificata con controlli a slider e azioni essenziali"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Semplificata</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setUiMode('expert')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  uiMode === 'expert'
+                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/45'
+                    : 'text-slate-300 hover:text-white border border-transparent'
+                }`}
+                title="Vista Esperta con tutti i controlli granulari, cataloghi e tabelle"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Esperta</span>
+              </button>
+            </div>
+
+            {/* Control 3: Protected Atomic Reset */}
             {!isBlindTrainee && (
-              <div className="hidden md:flex items-center gap-1 bg-slate-900/90 p-0.5 rounded-md border border-slate-800">
-                <button
-                  onClick={() => loadPreset('default')}
-                  className={`px-2 py-1 rounded text-[11px] font-medium transition ${
-                    simState?.topology.id === 'sorint-msp-default'
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Carica topologia iniziale Lab Baseline (difese minime)"
-                >
-                  Lab Baseline
-                </button>
-                <button
-                  onClick={() => loadPreset('protected')}
-                  className={`px-2 py-1 rounded text-[11px] font-medium transition ${
-                    simState?.topology.id === 'sorint-msp-protected'
-                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Carica topologia Hardened MSP (tutte le 16 difese attive)"
-                >
-                  Hardened MSP
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleQuickReset}
+                disabled={isResetting}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 border border-slate-700 text-xs font-semibold transition"
+                title="Ripristina lo stato iniziale della simulazione e della topologia"
+              >
+                <RotateCcw className={`w-4 h-4 ${isResetting ? 'animate-spin' : ''}`} />
+                <span>{isResetting ? 'Reset...' : 'Reset'}</span>
+              </button>
             )}
 
-            {isBlindTrainee && (
-              <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-[11px] font-bold text-amber-300">
-                <ShieldAlert className="w-3.5 h-3.5" />
-                <span>BLIND SOC — TRAINEE MODE</span>
+            {/* Control 4: Aula Blind SOC / Account Status */}
+            {isBlindTrainee ? (
+              <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs font-bold text-amber-200">
+                <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
+                <span>BLIND SOC</span>
                 <button
+                  type="button"
                   onClick={() => void leaveRoom()}
-                  className="ml-1 px-1.5 py-0.5 rounded bg-slate-900/80 hover:bg-red-500/20 text-[10px] font-semibold text-slate-200 border border-slate-700"
-                  title="Esci dalla stanza e torna al tuo lab"
+                  className="ml-1 px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-red-500/25 text-xs font-semibold text-slate-100 border border-slate-700"
                 >
                   Esci
                 </button>
               </div>
-            )}
-
-            {isInstructor && !classroom?.revealed && (
+            ) : (
               <button
-                onClick={() => void revealRoom()}
-                className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-semibold text-emerald-300"
-                title="Concludi blind mode e mostra pagella & incident report"
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>Reveal Debriefing ({classroom?.room_code})</span>
-              </button>
-            )}
-
-            {isInRoom && classroom?.revealed && (
-              <button
-                onClick={() => setActiveTab('soc')}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-[11px] font-bold text-emerald-300"
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>DEBRIEFING PRONTO</span>
-              </button>
-            )}
-          </div>
-
-          {/* Right Live Simulation Controls & WS Status */}
-          <div className="flex items-center gap-2.5">
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 text-xs font-mono">
-              <span className="text-slate-400">TICK</span>
-              <span className="text-cyan-400 font-bold">{simState?.tick ?? 0}</span>
-              <span className="text-slate-700">|</span>
-              <span
-                className={`uppercase font-semibold ${
-                  simState?.status === 'running'
-                    ? 'text-amber-400'
-                    : simState?.status === 'completed'
-                    ? 'text-emerald-400'
-                    : 'text-slate-300'
+                type="button"
+                onClick={() => setShowClassroom(true)}
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition ${
+                  isInRoom && classroom?.revealed
+                    ? 'bg-emerald-500/20 border-emerald-500/45 text-emerald-200'
+                    : isInRoom
+                    ? 'bg-cyan-500/20 border-cyan-500/45 text-cyan-200'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
                 }`}
               >
-                {simState?.status || 'idle'}
-              </span>
-            </div>
-
-            {!isBlindTrainee && (simState?.pending_steps ?? 0) > 0 && (
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={handlePlayPause}
-                  className="p-1.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30"
-                  title={simState?.status === 'running' ? 'Pausa' : 'Riprendi Play'}
-                >
-                  {simState?.status === 'running' ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                </button>
-                <button
-                  onClick={handleQuickStep}
-                  className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
-                  title="Esegui 1 Tick"
-                >
-                  <StepForward className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            {!isBlindTrainee && (
-              <button
-                onClick={handleQuickReset}
-                disabled={isResetting}
-                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 text-xs font-medium"
-                title="Ripristina lo stato iniziale della topologia"
-              >
-                <RotateCcw className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">{isResetting ? 'Reset...' : 'Reset'}</span>
+                <GraduationCap className="w-4 h-4 text-cyan-400" />
+                <span>
+                  {isInRoom && classroom?.revealed
+                    ? 'Debriefing'
+                    : isInRoom
+                    ? `Aula ${classroom?.room_code}`
+                    : 'Aula / Account'}
+                </span>
               </button>
             )}
-
-            <button
-              onClick={() => setActiveTab('tutorial')}
-              className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition ${
-                activeTab === 'tutorial'
-                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
-                  : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
-              }`}
-              title="Apri Guida & Tutorial Interattivo"
-            >
-              <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
-              <span className="hidden sm:inline">Guida</span>
-            </button>
-
-            <div
-              className={`flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-mono border ${
-                wsConnected
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                  : 'bg-red-500/10 text-red-400 border-red-500/30'
-              }`}
-            >
-              {wsConnected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-              <span>{wsConnected ? 'WS LIVE' : 'OFFLINE'}</span>
-            </div>
           </div>
         </header>
 
-        {/* First-Visit Compact Onboarding Banner (never shown to Blind SOC Trainees) */}
+        {/* First-Visit Compact Onboarding Banner (hidden for Blind SOC Trainees) */}
         {!welcomeDismissed && !isBlindTrainee && activeTab !== 'tutorial' && (
-          <div className="px-4 pt-2 shrink-0">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-lg bg-gradient-to-r from-cyan-950/60 via-slate-900/90 to-indigo-950/40 border border-cyan-500/35 text-xs">
-              <div className="flex items-center gap-2 text-slate-200">
-                <Compass className="w-4 h-4 text-cyan-400 shrink-0" />
+          <div className="px-5 lg:px-6 pt-3 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-gradient-to-r from-cyan-950/60 via-slate-900/90 to-indigo-950/40 border border-cyan-500/35 text-sm">
+              <div className="flex items-center gap-2.5 text-slate-200">
+                <Compass className="w-5 h-5 text-cyan-400 shrink-0" />
                 <span>
-                  <strong className="text-white">Prima volta su Enterprise Cyber Range?</strong> Segui il percorso interattivo in 5 minuti tra Rete MSP, Attacchi e SOC Console.
+                  <strong className="text-white">Prima volta su Enterprise Cyber Range?</strong>{' '}
+                  Segui la guida rapida in 5 minuti tra Mappa Rete, Simulatore e Difesa SOC.
                 </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 shrink-0">
                 <button
                   onClick={() => {
                     dismissWelcomeBanner();
                     setActiveTab('tutorial');
                   }}
-                  className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-[11px]"
+                  className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs sm:text-sm transition"
                 >
-                  Apri Tutorial (5 min)
+                  Apri Tutorial
                 </button>
                 <button
                   onClick={dismissWelcomeBanner}
-                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px]"
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs sm:text-sm transition"
                 >
                   Nascondi
                 </button>
@@ -505,19 +631,25 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
 
         {/* Notifications */}
         {(toast || error) && (
-          <div className="px-4 pt-2 space-y-1.5 shrink-0">
+          <div className="px-5 lg:px-6 pt-3 space-y-2 shrink-0">
             {toast && (
-              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-cyan-500/15 border border-cyan-500/40 text-xs text-cyan-200">
+              <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-sm text-cyan-100">
                 <span>{toast}</span>
-                <button onClick={() => setToast(null)} className="text-cyan-400 hover:text-white font-bold ml-4">
+                <button
+                  onClick={() => setToast(null)}
+                  className="text-cyan-300 hover:text-white font-bold ml-4"
+                >
                   ✕
                 </button>
               </div>
             )}
             {error && (
-              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-red-500/15 border border-red-500/40 text-xs text-red-200">
+              <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-red-500/15 border border-red-500/40 text-sm text-red-100">
                 <span>{error}</span>
-                <button onClick={() => setError(null)} className="text-red-400 hover:text-white font-bold ml-4">
+                <button
+                  onClick={() => setError(null)}
+                  className="text-red-300 hover:text-white font-bold ml-4"
+                >
                   ✕
                 </button>
               </div>
@@ -526,8 +658,9 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
         )}
 
         {/* Main Scrollable Viewport */}
-        <main className="flex-1 overflow-auto p-4">{children}</main>
+        <main className="flex-1 overflow-auto p-5 lg:p-6">{children}</main>
       </div>
+
       <Suspense fallback={null}>
         {showClassroom && <ClassroomModal onClose={() => setShowClassroom(false)} />}
       </Suspense>

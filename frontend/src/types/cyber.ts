@@ -611,6 +611,8 @@ export interface QuizProgressEntry {
   created_at: string;
 }
 
+export type UiMode = 'guided' | 'expert';
+
 export type ActiveTab =
   | 'dashboard'
   | 'network-lab'

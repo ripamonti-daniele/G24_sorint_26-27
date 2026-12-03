@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
   Award,
   BookOpen,
   CheckCircle2,
+  Compass,
   Crosshair,
   FileSearch,
   HelpCircle,
@@ -20,14 +22,24 @@ import type {
   QuizQuestion,
 } from '../../types/cyber';
 
+const LAST_MODULE_KEY = 'ecr_last_academy_module';
+
 export const AcademyView: React.FC = () => {
-  const { setActiveTab, setPreselectedAttackId, setError, user } = useCyberStore();
+  const { setActiveTab, setPreselectedAttackId, setError, user, classroom } = useCyberStore();
+  const isBlindTrainee = Boolean(classroom?.role === 'trainee' && !classroom.revealed);
   const activeUserId = user?.id || 'analyst-default';
   const [subTab, setSubTab] = useState<'modules' | 'drill' | 'quiz'>('modules');
 
   // Modules state
   const [modules, setModules] = useState<AcademyModule[]>([]);
   const [selectedModId, setSelectedModId] = useState<string>('');
+  const [savedModId, setSavedModId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LAST_MODULE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
 
   // Drill state
   const [drill, setDrill] = useState<InvestigationDrill | null>(null);
@@ -50,12 +62,16 @@ export const AcademyView: React.FC = () => {
     Promise.all([api.getAcademyModules(), api.getAcademyDrill(), api.getQuizProgress(activeUserId)])
       .then(([mRes, dRes, pRes]) => {
         setModules(mRes.modules);
-        if (mRes.modules[0]) setSelectedModId(mRes.modules[0].id);
+        const restored =
+          savedModId && mRes.modules.some((m) => m.id === savedModId)
+            ? savedModId
+            : mRes.modules[0]?.id || '';
+        setSelectedModId(restored);
         setDrill(dRes);
         setProgressHistory(pRes.history);
       })
       .catch((e) => setError(e instanceof Error ? e.message : 'Errore caricamento Academy'));
-  }, [setError, activeUserId]);
+  }, [setError, activeUserId, savedModId]);
 
   useEffect(() => {
     api
@@ -68,9 +84,24 @@ export const AcademyView: React.FC = () => {
       .catch(() => {});
   }, [quizLevel]);
 
+  const handleSelectModule = (modId: string) => {
+    setSelectedModId(modId);
+    setSavedModId(modId);
+    try {
+      localStorage.setItem(LAST_MODULE_KEY, modId);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const selectedMod = useMemo(
     () => modules.find((m) => m.id === selectedModId) || modules[0],
     [modules, selectedModId]
+  );
+
+  const resumeModule = useMemo(
+    () => (savedModId ? modules.find((m) => m.id === savedModId) : undefined),
+    [modules, savedModId]
   );
 
   const handleChooseDrillOption = (opt: {
@@ -121,126 +152,169 @@ export const AcademyView: React.FC = () => {
   }, [drill, drillPhase, drillSourceFilter]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-6 max-w-7xl mx-auto">
+      {/* Resume Progress Strip */}
+      {(resumeModule || progressHistory.length > 0) && (
+        <div className="p-5 rounded-2xl bg-gradient-to-r from-[#0d182d] via-[#0b1324] to-[#0e1b30] border border-cyan-500/35 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-cyan-500/15 border border-cyan-500/35 shrink-0">
+              <Compass className="w-5 h-5 text-cyan-300" />
+            </div>
+            <div>
+              <div className="text-xs font-mono uppercase text-cyan-300 font-semibold">
+                Riprendi da dove eri rimasto
+              </div>
+              <div className="text-base font-bold text-white">
+                {resumeModule
+                  ? `Modulo ${resumeModule.order}: ${resumeModule.title}`
+                  : 'Percorso Didattico SORINT.lab'}
+              </div>
+              {progressHistory[0] && (
+                <div className="text-sm text-slate-300">
+                  Ultimo Quiz ({progressHistory[0].level}):{' '}
+                  <strong className="text-emerald-300">{progressHistory[0].score_pct}%</strong>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {resumeModule && (
+            <button
+              onClick={() => {
+                setSubTab('modules');
+                handleSelectModule(resumeModule.id);
+              }}
+              className="px-4 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold flex items-center gap-2 transition"
+            >
+              <span>Riprendi Modulo</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Sub-navigation */}
-      <div className="p-3 rounded-xl bg-[#0b1220] border border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-lg border border-slate-800">
+      <div className="p-4 rounded-2xl bg-[#0b1220] border border-slate-800 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-2 bg-slate-900 p-1.5 rounded-xl border border-slate-800">
           {[
             { id: 'modules', label: `Moduli Didattici (${modules.length})`, icon: BookOpen },
             { id: 'drill', label: 'SOC Drill: Il Collaboratore Paziente', icon: FileSearch },
-            { id: 'quiz', label: 'Quiz Interattivo (3 Livelli)', icon: HelpCircle },
+            { id: 'quiz', label: 'Quiz Certificati (3 Livelli)', icon: HelpCircle },
           ].map((t) => {
             const Icon = t.icon;
             return (
               <button
                 key={t.id}
                 onClick={() => setSubTab(t.id as typeof subTab)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition border ${
                   subTab === t.id
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45'
+                    : 'border-transparent text-slate-300 hover:text-white hover:bg-slate-800/60'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" /> {t.label}
+                <Icon className="w-4 h-4" />
+                <span>{t.label}</span>
               </button>
             );
           })}
-        </div>
-        <div className="text-xs text-slate-400">
-          Formazione tecnica integrata con collegamento diretto agli scenari del simulatore
         </div>
       </div>
 
       {/* SUBTAB 1: 14 MODULES */}
       {subTab === 'modules' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-4 rounded-xl bg-[#0b1220] border border-slate-800 p-2.5 space-y-1.5 max-h-[660px] overflow-y-auto">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-4 rounded-2xl bg-[#0b1220] border border-slate-800 p-4 space-y-2.5 max-h-[720px] overflow-y-auto">
             {modules.map((m) => (
               <button
                 key={m.id}
-                onClick={() => setSelectedModId(m.id)}
-                className={`w-full text-left p-2.5 rounded-lg border transition ${
+                onClick={() => handleSelectModule(m.id)}
+                className={`w-full text-left p-4 rounded-xl border transition ${
                   selectedMod?.id === m.id
                     ? 'bg-cyan-500/15 border-cyan-500/50 text-white'
-                    : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    : 'bg-slate-900/60 border-slate-800 text-slate-200 hover:bg-slate-800'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold">
+                  <span className="text-sm font-bold">
                     {m.order}. {m.title}
                   </span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-950 text-cyan-400 shrink-0">
+                  <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-slate-950 text-cyan-300 shrink-0">
                     {m.level}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">{m.summary}</p>
+                <p className="text-xs text-slate-300 mt-1.5 line-clamp-2 leading-relaxed">
+                  {m.summary}
+                </p>
               </button>
             ))}
           </div>
 
           {selectedMod && (
-            <div className="lg:col-span-8 rounded-xl bg-[#0b1220] border border-slate-800 p-5 space-y-4 max-h-[660px] overflow-y-auto">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                <div>
-                  <span className="text-[11px] font-mono text-cyan-400 uppercase">
-                    Modulo {selectedMod.order} • Livello {selectedMod.level}
-                  </span>
-                  <h2 className="text-xl font-bold text-white mt-0.5">{selectedMod.title}</h2>
-                </div>
+            <div className="lg:col-span-8 rounded-2xl bg-[#0b1220] border border-slate-800 p-6 lg:p-7 space-y-6 max-h-[720px] overflow-y-auto">
+              <div className="border-b border-slate-800 pb-4">
+                <span className="text-xs font-mono text-cyan-300 uppercase">
+                  Modulo {selectedMod.order} · Livello {selectedMod.level}
+                </span>
+                <h2 className="text-2xl font-bold text-white mt-1">{selectedMod.title}</h2>
               </div>
 
-              <div className="space-y-3 text-xs leading-relaxed">
-                <div className="p-3.5 rounded-lg bg-slate-900/70 border border-slate-800">
-                  <h3 className="text-cyan-300 font-bold mb-1">Spiegazione Teorica</h3>
-                  <p className="text-slate-200">{selectedMod.theory}</p>
+              <div className="space-y-5">
+                <div className="p-5 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+                  <h3 className="text-lg font-semibold text-cyan-300">Spiegazione Teorica</h3>
+                  <p className="text-base leading-7 text-slate-200">{selectedMod.theory}</p>
                 </div>
 
-                <div className="p-3.5 rounded-lg bg-slate-900/70 border border-slate-800">
-                  <h3 className="text-indigo-300 font-bold mb-1">Approfondimento Tecnico</h3>
-                  <p className="text-slate-200">{selectedMod.deep_dive}</p>
+                <div className="p-5 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+                  <h3 className="text-lg font-semibold text-indigo-300">Approfondimento Tecnico</h3>
+                  <p className="text-base leading-7 text-slate-200">{selectedMod.deep_dive}</p>
                 </div>
 
-                <div className="p-3.5 rounded-lg bg-emerald-950/20 border border-emerald-500/30">
-                  <h3 className="text-emerald-300 font-bold mb-1">Esempio Applicativo</h3>
-                  <p className="text-slate-200">{selectedMod.example}</p>
+                <div className="p-5 rounded-xl bg-emerald-950/20 border border-emerald-500/35 space-y-2">
+                  <h3 className="text-lg font-semibold text-emerald-300">Esempio Applicativo</h3>
+                  <p className="text-base leading-7 text-slate-100">{selectedMod.example}</p>
                 </div>
 
-                <div className="p-3.5 rounded-lg bg-black/50 border border-slate-800">
-                  <h3 className="text-amber-300 font-bold mb-1.5">Schema Architetturale</h3>
-                  <pre className="font-mono text-[11px] text-cyan-300 whitespace-pre-wrap">
+                <div className="p-5 rounded-xl bg-black/50 border border-slate-800 space-y-2">
+                  <h3 className="text-lg font-semibold text-amber-300">Schema Architetturale</h3>
+                  <pre className="font-mono text-xs sm:text-sm text-cyan-300 whitespace-pre-wrap leading-relaxed">
                     {selectedMod.schematic}
                   </pre>
                 </div>
 
-                <div>
-                  <h3 className="font-bold text-white mb-2">Glossario Essenziale</h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="space-y-3">
+                  <h3 className="text-lg font-semibold text-white">Glossario Essenziale</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {selectedMod.glossary.map((g) => (
-                      <div key={g.term} className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
-                        <div className="font-mono font-bold text-cyan-300">{g.term}</div>
-                        <div className="text-slate-400 text-[11px] mt-0.5">{g.def}</div>
+                      <div
+                        key={g.term}
+                        className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-1"
+                      >
+                        <div className="font-mono text-sm font-bold text-cyan-300">{g.term}</div>
+                        <div className="text-sm text-slate-300 leading-relaxed">{g.def}</div>
                       </div>
                     ))}
                   </div>
                 </div>
 
-                <div>
-                  <h3 className="font-bold text-white mb-2">Sperimenta nel Simulatore</h3>
-                  <div className="flex flex-wrap gap-2">
-                    {selectedMod.linked_attacks.map((atkId) => (
-                      <button
-                        key={atkId}
-                        onClick={() => {
-                          setPreselectedAttackId(atkId);
-                          setActiveTab('simulator');
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-200 text-xs font-mono font-semibold flex items-center gap-1.5"
-                      >
-                        <Crosshair className="w-3.5 h-3.5" /> Simula: {atkId}
-                      </button>
-                    ))}
+                {!isBlindTrainee && (
+                  <div className="space-y-3 pt-2">
+                    <h3 className="text-lg font-semibold text-white">Sperimenta nel Simulatore</h3>
+                    <div className="flex flex-wrap gap-3">
+                      {selectedMod.linked_attacks.map((atkId) => (
+                        <button
+                          key={atkId}
+                          onClick={() => {
+                            setPreselectedAttackId(atkId);
+                            setActiveTab('simulator');
+                          }}
+                          className="px-4 py-2.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-100 text-sm font-mono font-semibold flex items-center gap-2 transition"
+                        >
+                          <Crosshair className="w-4 h-4" /> Simula: {atkId}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             </div>
           )}
@@ -249,41 +323,42 @@ export const AcademyView: React.FC = () => {
 
       {/* SUBTAB 2: INVESTIGATION DRILL */}
       {subTab === 'drill' && drill && (
-        <div className="space-y-4">
-          <div className="p-4 rounded-xl bg-[#0b1220] border border-slate-800 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-5">
+          <div className="p-6 rounded-2xl bg-[#0b1220] border border-slate-800 flex flex-wrap items-center justify-between gap-4">
             <div>
-              <div className="text-[11px] font-mono text-cyan-400">{drill.origin_note}</div>
-              <h2 className="text-lg font-bold text-white mt-0.5">{drill.title}</h2>
-              <p className="text-xs text-slate-400 mt-1 max-w-3xl">{drill.intro}</p>
+              <div className="text-xs font-mono text-cyan-300">{drill.origin_note}</div>
+              <h2 className="text-xl font-bold text-white mt-1">{drill.title}</h2>
+              <p className="text-base text-slate-300 mt-1 leading-relaxed max-w-3xl">
+                {drill.intro}
+              </p>
             </div>
             <button
               onClick={resetDrill}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold flex items-center gap-1.5"
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm font-semibold flex items-center gap-2"
             >
-              <RotateCcw className="w-3.5 h-3.5" /> Riavvia Indagine
+              <RotateCcw className="w-4 h-4" /> Riavvia Indagine
             </button>
           </div>
 
-          {/* Risk & Trust Bars */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="p-3.5 rounded-xl bg-[#0b1220] border border-slate-800">
-              <div className="flex justify-between text-xs mb-1.5">
-                <span className="text-slate-300 font-semibold">Rischio Compromissione Supply Chain</span>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div className="p-5 rounded-2xl bg-[#0b1220] border border-slate-800">
+              <div className="flex justify-between text-sm mb-2">
+                <span className="text-slate-200 font-semibold">Rischio Supply Chain</span>
                 <span className="font-mono font-bold text-red-400">{drillRisk}%</span>
               </div>
-              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+              <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-amber-500 to-red-500 transition-all"
                   style={{ width: `${drillRisk}%` }}
                 />
               </div>
             </div>
-            <div className="p-3.5 rounded-xl bg-[#0b1220] border border-slate-800">
-              <div className="flex justify-between text-xs mb-1.5">
-                <span className="text-slate-300 font-semibold">Affidabilità & Fiducia Team Dev/SOC</span>
+            <div className="p-5 rounded-2xl bg-[#0b1220] border border-slate-800">
+              <div className="flex justify-between text-sm mb-2">
+                <span className="text-slate-200 font-semibold">Affidabilità Team Dev/SOC</span>
                 <span className="font-mono font-bold text-emerald-400">{drillTrust}%</span>
               </div>
-              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+              <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all"
                   style={{ width: `${drillTrust}%` }}
@@ -292,12 +367,11 @@ export const AcademyView: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Phase & Decision Panel */}
-            <div className="lg:col-span-6 p-4 rounded-xl bg-[#0b1220] border border-slate-800 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-6 p-6 rounded-2xl bg-[#0b1220] border border-slate-800 space-y-4">
               {phaseFeedback && (
-                <div className="p-3 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-xs text-cyan-200">
-                  <strong>Esito Decisione Precedente:</strong> {phaseFeedback}
+                <div className="p-4 rounded-xl bg-cyan-500/10 border border-cyan-500/35 text-sm text-cyan-100 leading-relaxed">
+                  <strong>Esito Decisione:</strong> {phaseFeedback}
                 </div>
               )}
 
@@ -305,21 +379,23 @@ export const AcademyView: React.FC = () => {
                 (() => {
                   const phase = drill.phases[drillPhase];
                   return (
-                    <div className="space-y-3">
-                      <span className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-mono">
+                    <div className="space-y-4">
+                      <span className="px-3 py-1 rounded-full bg-indigo-500/20 text-indigo-200 text-xs font-mono">
                         Fase {drillPhase + 1} di {drill.phases.length}
                       </span>
-                      <h3 className="text-base font-bold text-white">{phase.title}</h3>
-                      <p className="text-xs text-slate-300 leading-relaxed">{phase.text}</p>
+                      <h3 className="text-xl font-bold text-white">{phase.title}</h3>
+                      <p className="text-base leading-7 text-slate-200">{phase.text}</p>
 
                       {phase.decision ? (
-                        <div className="space-y-2 pt-2">
-                          <div className="text-xs font-bold text-amber-300">{phase.decision.question}</div>
+                        <div className="space-y-2.5 pt-2">
+                          <div className="text-sm font-bold text-amber-300">
+                            {phase.decision.question}
+                          </div>
                           {phase.decision.options.map((opt, idx) => (
                             <button
                               key={idx}
                               onClick={() => handleChooseDrillOption(opt)}
-                              className="w-full text-left p-3 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-cyan-500/50 text-xs text-slate-200 transition"
+                              className="w-full text-left p-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-cyan-500/50 text-sm text-slate-100 transition"
                             >
                               {opt.text}
                             </button>
@@ -328,7 +404,7 @@ export const AcademyView: React.FC = () => {
                       ) : (
                         <button
                           onClick={() => setDrillPhase((p) => p + 1)}
-                          className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold"
+                          className="px-5 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold"
                         >
                           Avanza alla Fase Successiva →
                         </button>
@@ -337,34 +413,31 @@ export const AcademyView: React.FC = () => {
                   );
                 })()
               ) : (
-                <div className="p-4 rounded-xl bg-slate-900 border border-slate-700 space-y-3">
-                  <div className="flex items-center gap-2 text-base font-bold text-white">
-                    <Award className="w-5 h-5 text-cyan-400" />
+                <div className="p-5 rounded-xl bg-slate-900 border border-slate-700 space-y-3">
+                  <div className="flex items-center gap-2 text-lg font-bold text-white">
+                    <Award className="w-6 h-6 text-cyan-400" />
                     Indagine Completata
                   </div>
-                  <p className="text-xs text-slate-300">
-                    Rischio Finale: <strong className="text-red-400">{drillRisk}%</strong> • Fiducia Team:{' '}
+                  <p className="text-base text-slate-200">
+                    Rischio Finale: <strong className="text-red-400">{drillRisk}%</strong> · Fiducia Team:{' '}
                     <strong className="text-emerald-400">{drillTrust}%</strong>
                   </p>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-sm text-slate-300 leading-relaxed">
                     {drillRisk <= 20
-                      ? 'Eccellente: hai applicato principi DevSecOps, correlato i segnali deboli e contenuto la compromissione supply chain preservando le evidenze forensi.'
-                      : 'Alcune decisioni hanno aumentato l’esposizione della pipeline CI/CD. Rivedi gli indizi reali a destra e riprova l’indagine.'}
+                      ? 'Eccellente: hai correlato i segnali deboli e contenuto la compromissione supply chain.'
+                      : 'Alcune decisioni hanno aumentato il rischio CI/CD. Rivedi gli indizi reali a destra e riprova.'}
                   </p>
                 </div>
               )}
             </div>
 
-            {/* Clues Triage Panel */}
-            <div className="lg:col-span-6 p-4 rounded-xl bg-[#0b1220] border border-slate-800 space-y-3">
+            <div className="lg:col-span-6 p-6 rounded-2xl bg-[#0b1220] border border-slate-800 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-bold text-white">
-                  Triage Indizi (Segnali Reali vs Falsi Positivi)
-                </h3>
+                <h3 className="text-lg font-semibold text-white">Triage Indizi</h3>
                 <select
                   value={drillSourceFilter}
                   onChange={(e) => setDrillSourceFilter(e.target.value)}
-                  className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs"
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-200"
                 >
                   <option value="all">Tutte le fonti</option>
                   {Object.entries(drill.sources).map(([k, v]) => (
@@ -375,7 +448,7 @@ export const AcademyView: React.FC = () => {
                 </select>
               </div>
 
-              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              <div className="space-y-3 max-h-[440px] overflow-y-auto pr-1">
                 {visibleClues.map((clue) => {
                   const guessed = triageGuesses[clue.id];
                   const hasGuess = guessed !== undefined;
@@ -383,42 +456,42 @@ export const AcademyView: React.FC = () => {
                   return (
                     <div
                       key={clue.id}
-                      className="p-3 rounded-lg bg-slate-900/80 border border-slate-800 text-xs space-y-2"
+                      className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 text-sm space-y-2.5"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="px-1.5 py-0.5 rounded bg-slate-950 text-cyan-400 font-mono text-[10px]">
+                        <span className="px-2.5 py-0.5 rounded bg-slate-950 text-cyan-300 font-mono text-xs">
                           {drill.sources[clue.source] || clue.source}
                         </span>
-                        <div className="flex gap-1.5">
+                        <div className="flex gap-2">
                           <button
                             onClick={() => setTriageGuesses({ ...triageGuesses, [clue.id]: true })}
-                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            className={`px-3 py-1 rounded-lg text-xs font-semibold border ${
                               guessed === true
-                                ? 'bg-red-500/25 border-red-500 text-red-200'
-                                : 'bg-slate-950 border-slate-700 text-slate-400'
+                                ? 'bg-red-500/25 border-red-500 text-red-100'
+                                : 'bg-slate-950 border-slate-700 text-slate-300'
                             }`}
                           >
                             Segnale Reale
                           </button>
                           <button
                             onClick={() => setTriageGuesses({ ...triageGuesses, [clue.id]: false })}
-                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            className={`px-3 py-1 rounded-lg text-xs font-semibold border ${
                               guessed === false
-                                ? 'bg-emerald-500/25 border-emerald-500 text-emerald-200'
-                                : 'bg-slate-950 border-slate-700 text-slate-400'
+                                ? 'bg-emerald-500/25 border-emerald-500 text-emerald-100'
+                                : 'bg-slate-950 border-slate-700 text-slate-300'
                             }`}
                           >
                             Falso Positivo
                           </button>
                         </div>
                       </div>
-                      <p className="text-slate-200">{clue.text}</p>
+                      <p className="text-slate-100 leading-relaxed">{clue.text}</p>
                       {hasGuess && (
                         <div
-                          className={`p-2 rounded text-[11px] border ${
+                          className={`p-3 rounded-lg text-xs border ${
                             correct
-                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                              ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                              : 'bg-amber-500/10 border-amber-500/35 text-amber-100'
                           }`}
                         >
                           <strong>{correct ? 'Valutazione Corretta:' : 'Attenzione:'}</strong> {clue.why}
@@ -433,26 +506,26 @@ export const AcademyView: React.FC = () => {
         </div>
       )}
 
-      {/* SUBTAB 3: INTERACTIVE QUIZ ENGINE */}
+      {/* SUBTAB 3: QUIZ */}
       {subTab === 'quiz' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-8 space-y-4">
-            <div className="p-4 rounded-xl bg-[#0b1220] border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8 space-y-5">
+            <div className="p-5 rounded-2xl bg-[#0b1220] border border-slate-800 flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2 className="text-base font-bold text-white">Quiz Tecnico Certificato</h2>
-                <p className="text-xs text-slate-400">
-                  Domande a risposta multipla, Vero/Falso, analisi log SIEM/AD, scenari e contromisure.
+                <h2 className="text-lg font-bold text-white">Quiz Tecnico Certificato</h2>
+                <p className="text-sm text-slate-300 mt-0.5">
+                  Domande su log SIEM/AD, difesa perimetrale, ransomware e architettura Zero Trust.
                 </p>
               </div>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-2">
                 {(['Base', 'Intermedio', 'Avanzato', 'Tutti'] as const).map((lvl) => (
                   <button
                     key={lvl}
                     onClick={() => setQuizLevel(lvl)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
+                    className={`px-3.5 py-2 rounded-xl text-sm font-semibold border ${
                       quizLevel === lvl
-                        ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                        ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
                     }`}
                   >
                     {lvl}
@@ -462,29 +535,34 @@ export const AcademyView: React.FC = () => {
             </div>
 
             {!gradeResult ? (
-              <div className="space-y-3">
+              <div className="space-y-4">
                 {questions.map((q, idx) => (
-                  <div key={q.id} className="p-4 rounded-xl bg-[#0b1220] border border-slate-800 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                      <span className="text-cyan-400">
-                        Domanda {idx + 1}/{questions.length} • {q.level}
+                  <div
+                    key={q.id}
+                    className="p-5 rounded-2xl bg-[#0b1220] border border-slate-800 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                      <span className="text-cyan-300">
+                        Domanda {idx + 1}/{questions.length} · {q.level}
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 uppercase">
+                      <span className="px-2.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200 uppercase">
                         {q.type}
                       </span>
                     </div>
-                    <div className="text-sm font-semibold text-white">{q.question}</div>
-                    <div className="space-y-1.5">
+                    <div className="text-base font-semibold text-white leading-relaxed">
+                      {q.question}
+                    </div>
+                    <div className="space-y-2">
                       {q.options.map((opt, oIdx) => {
                         const chosen = answers[q.id] === oIdx;
                         return (
                           <button
                             key={oIdx}
                             onClick={() => setAnswers({ ...answers, [q.id]: oIdx })}
-                            className={`w-full text-left p-2.5 rounded-lg border text-xs transition ${
+                            className={`w-full text-left p-3.5 rounded-xl border text-sm transition ${
                               chosen
                                 ? 'bg-cyan-500/20 border-cyan-400 text-white'
-                                : 'bg-slate-900/70 border-slate-800 text-slate-300 hover:bg-slate-800'
+                                : 'bg-slate-900/70 border-slate-800 text-slate-200 hover:bg-slate-800'
                             }`}
                           >
                             {opt}
@@ -498,22 +576,22 @@ export const AcademyView: React.FC = () => {
                 <button
                   onClick={handleSubmitQuiz}
                   disabled={Object.keys(answers).length === 0}
-                  className="w-full py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-sm font-bold"
+                  className="w-full py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-base font-bold transition"
                 >
-                  Verifica Risposte e Registra Punteggio ({Object.keys(answers).length}/{questions.length})
+                  Verifica Risposte ({Object.keys(answers).length}/{questions.length})
                 </button>
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-4">
                 <div
-                  className={`p-5 rounded-xl border flex flex-wrap items-center justify-between gap-4 ${
+                  className={`p-6 rounded-2xl border flex flex-wrap items-center justify-between gap-4 ${
                     gradeResult.passed
                       ? 'bg-emerald-950/25 border-emerald-500/40'
                       : 'bg-red-950/25 border-red-500/40'
                   }`}
                 >
                   <div>
-                    <div className="text-xs font-mono uppercase text-slate-300">
+                    <div className="text-xs font-mono uppercase text-slate-200">
                       Risultato Quiz ({gradeResult.level})
                     </div>
                     <div className="text-3xl font-bold font-mono text-white mt-1">
@@ -522,10 +600,10 @@ export const AcademyView: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-3">
                     <span
-                      className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-bold border ${
                         gradeResult.passed
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                          : 'bg-red-500/20 text-red-300 border-red-500/40'
+                          ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
+                          : 'bg-red-500/20 text-red-200 border-red-500/40'
                       }`}
                     >
                       {gradeResult.passed ? 'SUPERATO (≥70%)' : 'NON SUPERATO (<70%)'}
@@ -535,7 +613,7 @@ export const AcademyView: React.FC = () => {
                         setGradeResult(null);
                         setAnswers({});
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white"
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-semibold text-white"
                     >
                       Ripeti Quiz
                     </button>
@@ -545,29 +623,29 @@ export const AcademyView: React.FC = () => {
                 {gradeResult.results.map((r) => (
                   <div
                     key={r.question_id}
-                    className={`p-4 rounded-xl border text-xs space-y-1.5 ${
+                    className={`p-5 rounded-2xl border text-sm space-y-2 ${
                       r.is_correct
-                        ? 'bg-emerald-950/15 border-emerald-500/30'
-                        : 'bg-red-950/15 border-red-500/30'
+                        ? 'bg-emerald-950/15 border-emerald-500/35'
+                        : 'bg-red-950/15 border-red-500/35'
                     }`}
                   >
                     <div className="flex items-center gap-2 font-bold text-white">
                       {r.is_correct ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                       ) : (
-                        <XCircle className="w-4 h-4 text-red-400 shrink-0" />
+                        <XCircle className="w-5 h-5 text-red-400 shrink-0" />
                       )}
                       <span>{r.question}</span>
                     </div>
-                    <div className="pl-6 text-slate-300">
+                    <div className="pl-7 text-slate-200">
                       Tua risposta: <span className="font-semibold">{r.selected_text}</span>
                     </div>
                     {!r.is_correct && (
-                      <div className="pl-6 text-emerald-300">
+                      <div className="pl-7 text-emerald-300">
                         Risposta corretta: <span className="font-semibold">{r.correct_text}</span>
                       </div>
                     )}
-                    <div className="pl-6 text-slate-400 italic">{r.explanation}</div>
+                    <div className="pl-7 text-slate-300 italic">{r.explanation}</div>
                   </div>
                 ))}
               </div>
@@ -575,31 +653,31 @@ export const AcademyView: React.FC = () => {
           </div>
 
           {/* Quiz Progress History */}
-          <div className="lg:col-span-4 p-4 rounded-xl bg-[#0b1220] border border-slate-800 h-fit space-y-3">
-            <div className="flex items-center gap-2 text-sm font-bold text-white">
-              <ShieldAlert className="w-4 h-4 text-cyan-400" />
+          <div className="lg:col-span-4 p-5 rounded-2xl bg-[#0b1220] border border-slate-800 h-fit space-y-4">
+            <div className="flex items-center gap-2 text-lg font-semibold text-white">
+              <ShieldAlert className="w-5 h-5 text-cyan-400" />
               <span>Progressi Registrati</span>
             </div>
             {progressHistory.length === 0 ? (
-              <div className="text-xs text-slate-500 py-6 text-center">
+              <div className="text-sm text-slate-400 py-8 text-center">
                 Completa un quiz per salvare il punteggio nello storico.
               </div>
             ) : (
-              <div className="space-y-2 max-h-[500px] overflow-y-auto">
+              <div className="space-y-2.5 max-h-[520px] overflow-y-auto">
                 {progressHistory.map((h) => (
                   <div
                     key={h.id}
-                    className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between text-xs"
+                    className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between text-sm"
                   >
                     <div>
                       <div className="font-semibold text-white">Livello {h.level}</div>
-                      <div className="text-[10px] text-slate-500">
+                      <div className="text-xs text-slate-400">
                         {h.correct_count}/{h.total_questions} corrette
                       </div>
                     </div>
                     <span
-                      className={`font-mono font-bold px-2 py-0.5 rounded ${
-                        h.passed ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'
+                      className={`font-mono font-bold px-2.5 py-1 rounded-lg ${
+                        h.passed ? 'bg-emerald-500/20 text-emerald-200' : 'bg-red-500/20 text-red-200'
                       }`}
                     >
                       {h.score_pct}%

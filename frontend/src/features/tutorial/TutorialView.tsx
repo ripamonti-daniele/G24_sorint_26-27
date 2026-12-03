@@ -148,7 +148,7 @@ export const TutorialView: React.FC = () => {
         {/* Checklist Mini Counter */}
         {!isBlindTrainee && (
           <div className="px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 min-w-[200px]">
-            <div className="flex items-center justify-between text-[11px] mb-1.5">
+              <div className="flex items-center justify-between text-xs mb-1.5">
               <span className="text-slate-400 font-medium">Avanzamento Primi 5 Min</span>
               <span className="font-mono font-bold text-cyan-300">
                 {completedCount}/{totalSteps} ({progressPct}%)
@@ -188,9 +188,9 @@ export const TutorialView: React.FC = () => {
                 className="p-3.5 rounded-xl bg-[#0b1220] border border-slate-800 flex flex-col justify-between gap-3"
               >
                 <div className="space-y-2">
-                  <h3 className="text-xs font-bold text-white">{item.title}</h3>
-                  <p className="text-[11px] text-slate-300">{item.summary}</p>
-                  <ul className="space-y-1 text-[11px] text-slate-400 list-disc list-inside">
+                  <h3 className="text-sm font-bold text-white">{item.title}</h3>
+                  <p className="text-xs text-slate-300 leading-relaxed">{item.summary}</p>
+                  <ul className="space-y-1 text-xs text-slate-300 list-disc list-inside leading-relaxed">
                     {item.details.map((d, i) => (
                       <li key={i}>{d}</li>
                     ))}
@@ -240,7 +240,7 @@ export const TutorialView: React.FC = () => {
         {subTab === 'quickstart' && !isBlindTrainee && completedCount > 0 && (
           <button
             onClick={resetProgress}
-            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 flex items-center gap-1"
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1"
           >
             <RotateCcw className="w-3 h-3" /> Azzera progressi
           </button>
@@ -257,7 +257,7 @@ export const TutorialView: React.FC = () => {
                 <Activity className="w-4 h-4 text-cyan-400" />
                 Ciclo Operativo Completo (6 Step)
               </h2>
-              <span className="text-[11px] font-mono text-slate-400">Spunta i passaggi completati</span>
+              <span className="text-xs font-mono text-slate-300">Spunta i passaggi completati</span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
@@ -277,7 +277,7 @@ export const TutorialView: React.FC = () => {
                         : 'bg-slate-900/90 border-slate-800 hover:border-cyan-500/40 text-slate-200'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-[10px] font-mono">
+                    <div className="flex items-center justify-between text-xs font-mono">
                       <span className={done ? 'text-emerald-400 font-bold' : 'text-cyan-400'}>
                         STEP {idx + 1}
                       </span>
@@ -289,7 +289,7 @@ export const TutorialView: React.FC = () => {
                         <span className="w-3.5 h-3.5 rounded-full border border-slate-600" />
                       )}
                     </div>
-                    <div className="text-[11px] font-semibold leading-tight">{st.shortTitle}</div>
+                    <div className="text-xs font-semibold leading-snug">{st.shortTitle}</div>
                   </button>
                 );
               })}
@@ -333,7 +333,7 @@ export const TutorialView: React.FC = () => {
                       </label>
                     </div>
 
-                    <div className="px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] text-cyan-200/90">
+                    <div className="px-3.5 py-2.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-cyan-200 leading-relaxed">
                       <span className="font-bold text-cyan-400">Pro Tip:</span> {st.proTip}
                     </div>
                   </div>
@@ -342,13 +342,13 @@ export const TutorialView: React.FC = () => {
                     <button
                       onClick={() => toggleStep(st.id)}
                       disabled={blockedInBlind}
-                      className="text-[11px] font-semibold text-slate-400 hover:text-white disabled:opacity-40"
+                      className="text-xs font-semibold text-slate-300 hover:text-white disabled:opacity-40"
                     >
                       {done ? 'Segna da completare' : 'Segna completato'}
                     </button>
 
                     {blockedInBlind ? (
-                      <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-semibold flex items-center gap-1">
+                      <span className="px-3 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs font-semibold flex items-center gap-1">
                         <Lock className="w-3 h-3" /> Bloccato in Blind Mode
                       </span>
                     ) : (
@@ -402,15 +402,15 @@ export const TutorialView: React.FC = () => {
                   >
                     <div className="space-y-1 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${diffBadge(m.difficulty)}`}>
+                        <span className={`px-2.5 py-0.5 rounded text-xs font-bold border ${diffBadge(m.difficulty)}`}>
                           {m.difficulty}
                         </span>
-                        <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-300 flex items-center gap-1">
-                          <Clock className="w-3 h-3 text-cyan-400" /> {m.duration}
+                        <span className="px-2.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5 text-cyan-400" /> {m.duration}
                         </span>
                       </div>
-                      <h3 className="text-sm font-bold text-white">{m.title}</h3>
-                      <p className="text-xs text-slate-400">{m.summary}</p>
+                      <h3 className="text-base font-bold text-white">{m.title}</h3>
+                      <p className="text-sm text-slate-300 leading-relaxed">{m.summary}</p>
                     </div>
                     <div className="text-slate-400 shrink-0">
                       {isOpen ? <ChevronUp className="w-5 h-5" /> : <ChevronDown className="w-5 h-5" />}
@@ -422,9 +422,9 @@ export const TutorialView: React.FC = () => {
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                         {m.steps.map((s, idx) => (
                           <div key={idx} className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-1">
-                            <div className="text-[10px] font-mono font-bold text-cyan-400">PASSO {idx + 1}</div>
-                            <div className="text-xs font-bold text-white">{s.title}</div>
-                            <p className="text-[11px] text-slate-300 leading-relaxed">{s.detail}</p>
+                            <div className="text-xs font-mono font-bold text-cyan-400">PASSO {idx + 1}</div>
+                            <div className="text-sm font-bold text-white">{s.title}</div>
+                            <p className="text-xs text-slate-300 leading-relaxed">{s.detail}</p>
                           </div>
                         ))}
                       </div>
@@ -465,11 +465,11 @@ export const TutorialView: React.FC = () => {
                     <div key={item.status} className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-1">
                       <div className="flex items-center gap-2">
                         <span className={`w-2 h-2 rounded-full ${st.dot}`} />
-                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${st.badge}`}>
+                        <span className={`px-2 py-0.5 rounded text-xs font-mono border ${st.badge}`}>
                           {item.label}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-300 leading-snug">{item.meaning}</p>
+                      <p className="text-xs text-slate-300 leading-relaxed">{item.meaning}</p>
                     </div>
                   );
                 })}
@@ -499,11 +499,11 @@ export const TutorialView: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-bold text-white">Architettura MSP a 10 VLAN (Topologia SORINT.lab)</h2>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-xs sm:text-sm text-slate-300">
                   Confronto tra preset iniziale Lab Baseline e preset Hardened MSP (con segmentazione inter-tenant attiva).
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5 text-[11px]">
+              <div className="flex flex-wrap gap-1.5 text-xs">
                 {(['Tutti', 'sorint-core', 'tenant-alpha', 'tenant-beta'] as const).map((t) => (
                   <button
                     key={t}
@@ -539,15 +539,15 @@ export const TutorialView: React.FC = () => {
                       <td className="py-2 font-mono font-bold text-cyan-400">V{v.vlanId}</td>
                       <td className="py-2">
                         <div className="font-semibold text-white">{v.name}</div>
-                        <div className="text-[10px] text-slate-500">{v.zone}</div>
+                        <div className="text-xs text-slate-400">{v.zone}</div>
                       </td>
                       <td className="py-2 font-mono text-indigo-300">{v.tenant}</td>
                       <td className="py-2 font-mono text-slate-300">
-                        {v.subnet} <span className="text-slate-500">(GW {v.gateway})</span>
+                        {v.subnet} <span className="text-slate-400">(GW {v.gateway})</span>
                       </td>
                       <td className="py-2">
                         <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                          className={`px-2.5 py-0.5 rounded text-xs font-semibold ${
                             v.basePreset === 'Isolata'
                               ? 'bg-emerald-500/15 text-emerald-300'
                               : 'bg-amber-500/15 text-amber-300'
@@ -558,7 +558,7 @@ export const TutorialView: React.FC = () => {
                       </td>
                       <td className="py-2">
                         <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                          className={`px-2.5 py-0.5 rounded text-xs font-semibold ${
                             v.hardenedPreset === 'Isolata'
                               ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
                               : 'bg-slate-800 text-slate-300'
@@ -618,7 +618,7 @@ export const TutorialView: React.FC = () => {
                       <Users className="w-4 h-4" /> {r.role}
                     </h3>
                   </div>
-                  <span className="inline-block mt-1 px-2 py-0.5 rounded bg-slate-950/70 border border-slate-800 text-[10px] font-mono">
+                  <span className="inline-block mt-1 px-2.5 py-0.5 rounded bg-slate-950/70 border border-slate-800 text-xs font-mono">
                     {r.badge}
                   </span>
                 </div>

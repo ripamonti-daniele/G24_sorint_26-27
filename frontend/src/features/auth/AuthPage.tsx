@@ -121,7 +121,7 @@ export const AuthPage: React.FC = () => {
                   <Icon className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
                   <div>
                     <div className="font-semibold text-slate-100">{item.title}</div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">{item.desc}</div>
+                    <div className="text-xs text-slate-300 mt-0.5">{item.desc}</div>
                   </div>
                 </div>
               );

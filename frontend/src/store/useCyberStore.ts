@@ -18,9 +18,22 @@ import type {
   SimulationState,
   Topology,
   TopologySummary,
+  UiMode,
 } from '../types/cyber';
 
+const UI_MODE_STORAGE_KEY = 'ecr_ui_mode';
+
+function loadInitialUiMode(): UiMode {
+  try {
+    return localStorage.getItem(UI_MODE_STORAGE_KEY) === 'expert' ? 'expert' : 'guided';
+  } catch {
+    return 'guided';
+  }
+}
+
 interface CyberStore {
+  uiMode: UiMode;
+  setUiMode: (mode: UiMode) => void;
   activeTab: ActiveTab;
   setActiveTab: (tab: ActiveTab) => void;
 
@@ -162,6 +175,15 @@ async function connectSimulationWs(
 }
 
 export const useCyberStore = create<CyberStore>((set, get) => ({
+  uiMode: loadInitialUiMode(),
+  setUiMode: (mode) => {
+    set({ uiMode: mode });
+    try {
+      localStorage.setItem(UI_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage errors
+    }
+  },
   activeTab: 'dashboard',
   setActiveTab: (tab) => {
     set({ activeTab: tab });
