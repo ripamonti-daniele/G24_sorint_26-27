@@ -30,6 +30,16 @@ from app.engines.attack_catalog import (
     ATTACK_CATALOG,
     PREBUILT_ATTACK_CHAINS,
 )
+from app.engines.classroom_engine import (
+    ClassroomManager,
+    ClassroomRoom,
+    build_incident_report_payload,
+    compute_scorecard,
+    render_incident_report_markdown,
+    sanitize_alert_for_trainee,
+    sanitize_soc_overview_for_trainee,
+    sanitize_state_for_trainee,
+)
 from app.engines.defense_engine import DefenseEngine, default_defenses
 from app.engines.network_engine import NetworkEngine
 from app.engines.simulation_engine import SimulationEngine
@@ -131,6 +141,34 @@ class RestoreDeviceRequest(BaseModel):
     device_id: str
 
 
+class UnblockRuleRequest(BaseModel):
+    rule_id: str
+    firewall_id: Optional[str] = None
+
+
+class NoiseConfigRequest(BaseModel):
+    noise_level: str = Field(pattern="^(off|low|medium|high)$")
+    seed: Optional[int] = None
+
+
+class AlertTriageRequest(BaseModel):
+    action: str = Field(pattern="^(investigating|dismissed_fp|escalated_tp)$")
+    note: Optional[str] = None
+
+
+class ClassroomCreateRequest(BaseModel):
+    display_name: str = "Instructor"
+
+
+class ClassroomJoinRequest(BaseModel):
+    room_code: str = Field(min_length=4, max_length=24)
+    display_name: str = "SOC Analyst"
+
+
+class ClassroomRevealRequest(BaseModel):
+    room_code: Optional[str] = None
+
+
 class QuizSubmitRequest(BaseModel):
     user_id: str = "analyst-default"
     level: str = "Tutti"
@@ -200,6 +238,15 @@ def _trusted_proxy_hops() -> int:
     if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PUBLIC_DOMAIN"):
         return 1
     return 0
+
+
+def _rate_limit_scale() -> float:
+    raw = os.getenv("RATE_LIMIT_SCALE", "1.0").strip()
+    try:
+        val = float(raw)
+    except ValueError:
+        return 1.0
+    return max(0.5, min(20.0, val))
 
 
 def _build_allowed_origins() -> List[str]:
@@ -293,7 +340,8 @@ class SlidingWindowRateLimiter:
 def _enforce_rate_limit(request: Request, bucket: str, limit: int, window_seconds: int = 60) -> None:
     rt = get_runtime()
     ip = _get_client_ip(request)
-    allowed, retry_after = rt.rate_limiter.check(f"{bucket}:{ip}", limit=limit, window_seconds=window_seconds)
+    scaled_limit = max(1, int(round(limit * _rate_limit_scale())))
+    allowed, retry_after = rt.rate_limiter.check(f"{bucket}:{ip}", limit=scaled_limit, window_seconds=window_seconds)
     if not allowed:
         raise HTTPException(
             status_code=429,
@@ -370,6 +418,44 @@ class SessionContext:
         self.stream_task = None
 
 
+class ActiveContext:
+    """Resolved request scope binding a caller session to either Solo sandbox or a shared Classroom."""
+
+    def __init__(
+        self,
+        caller_key: str,
+        caller_ctx: SessionContext,
+        room: Optional[ClassroomRoom],
+        role: str,
+    ):
+        self.caller_key = caller_key
+        self.caller_ctx = caller_ctx
+        self.room = room
+        self.role = role
+
+    @property
+    def engine(self) -> SimulationEngine:
+        return self.room.engine if self.room else self.caller_ctx.engine
+
+    @property
+    def owner_id(self) -> Optional[str]:
+        return self.caller_ctx.current_owner_id
+
+    @property
+    def is_blind_trainee(self) -> bool:
+        return self.role == "trainee" and self.room is not None and not self.room.revealed
+
+    @property
+    def actor_label(self) -> str:
+        if self.room:
+            if self.role == "instructor":
+                return f"Instructor ({self.room.instructor_name})"
+            t = self.room.trainees.get(self.caller_key)
+            if t:
+                return f"Trainee ({t['display_name']})"
+        return self.caller_ctx.current_owner_id or "SOC Analyst"
+
+
 class AppRuntime:
     MAX_AUTH_SESSIONS = 200
     MAX_GUEST_SESSIONS = 80
@@ -382,6 +468,8 @@ class AppRuntime:
         self.repo = CyberRangeRepository()
         self.academy = AcademyEngine()
         self.rate_limiter = SlidingWindowRateLimiter()
+        self.classroom = ClassroomManager()
+        self.room_stream_tasks: Dict[str, asyncio.Task] = {}
         self.auth_sessions: Dict[str, SessionContext] = {}
         self.guest_sessions: Dict[str, SessionContext] = {}
         self.ws_tickets: Dict[str, Tuple[str, float]] = {}
@@ -511,24 +599,141 @@ class AppRuntime:
                 owner_id=eff_owner,
             )
 
+    def build_classroom_status(self, caller_key: str) -> Dict[str, Any]:
+        room, role = self.classroom.get_caller_room(caller_key)
+        if not room:
+            ctx = self.auth_sessions.get(caller_key) or self.guest_sessions.get(caller_key)
+            return {
+                "role": "solo",
+                "room_code": None,
+                "blind_active": False,
+                "revealed": False,
+                "participants_count": 1,
+                "trainees": [],
+                "noise_level": ctx.engine.soc_engine.noise_level if ctx else "off",
+                "scorecard": None,
+                "revealed_truth": None,
+            }
+        is_blind_hidden = (role == "trainee" and not room.revealed)
+        scorecard_data = None if is_blind_hidden else compute_scorecard(room.engine).model_dump()
+        truth_data = None
+        if not is_blind_hidden:
+            truth_data = {
+                "attack_id": room.engine.current_attack_id,
+                "chain_id": room.engine.current_chain_id,
+                "scenario_name": room.engine.current_scenario_name,
+                "noise_level": room.engine.soc_engine.noise_level,
+            }
+        return {
+            "role": role,
+            "room_code": room.room_code,
+            "instructor_name": room.instructor_name,
+            "blind_active": room.blind_active and not room.revealed,
+            "revealed": room.revealed,
+            "participants_count": 1 + len(room.trainees),
+            "trainees": [
+                {"display_name": t["display_name"], "joined_at": t["joined_at"]}
+                for t in room.trainees.values()
+            ],
+            "noise_level": None if is_blind_hidden else room.engine.soc_engine.noise_level,
+            "scorecard": scorecard_data,
+            "revealed_truth": truth_data,
+        }
+
+    def serialize_state_for_caller(self, caller_key: str) -> Dict[str, Any]:
+        room, role = self.classroom.get_caller_room(caller_key)
+        if room:
+            raw = room.engine.get_state()
+            payload = sanitize_state_for_trainee(raw) if (role == "trainee" and not room.revealed) else raw
+            payload["classroom"] = self.build_classroom_status(caller_key)
+            return payload
+        ctx = self.get_session(caller_key)
+        payload = ctx.engine.get_state()
+        payload["classroom"] = self.build_classroom_status(caller_key)
+        return payload
+
+    async def cancel_room_stream(self, room_code: str) -> None:
+        task = self.room_stream_tasks.pop(room_code, None)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def cancel_scope_stream(self, scope: ActiveContext) -> None:
+        if scope.room:
+            await self.cancel_room_stream(scope.room.room_code)
+        else:
+            await scope.caller_ctx.cancel_stream()
+
+    async def broadcast_for_caller(self, caller_key: str) -> None:
+        room, _ = self.classroom.get_caller_room(caller_key)
+        if room:
+            await self.broadcast_room(room)
+        else:
+            ctx = self.get_session(caller_key)
+            await ctx.ws_manager.broadcast({"type": "simulation_state", "data": self.serialize_state_for_caller(caller_key)})
+
+    async def broadcast_scope(self, scope: ActiveContext) -> None:
+        if scope.room:
+            await self.broadcast_room(scope.room)
+        else:
+            await scope.caller_ctx.ws_manager.broadcast({"type": "simulation_state", "data": self.serialize_state_for_caller(scope.caller_key)})
+
+    async def broadcast_room(self, room: ClassroomRoom) -> None:
+        keys = [room.instructor_session_key] + list(room.trainees.keys())
+        for k in keys:
+            ctx = self.auth_sessions.get(k) or self.guest_sessions.get(k)
+            if ctx and ctx.ws_manager.clients:
+                payload = self.serialize_state_for_caller(k)
+                await ctx.ws_manager.broadcast({"type": "simulation_state", "data": payload})
+
     async def broadcast_state(self) -> None:
-        await self.default_session.broadcast_state()
+        await self.broadcast_for_caller("default")
 
     async def cancel_stream(self) -> None:
         for ctx in list(self.auth_sessions.values()) + list(self.guest_sessions.values()):
             await ctx.cancel_stream()
+        for rc in list(self.room_stream_tasks.keys()):
+            await self.cancel_room_stream(rc)
 
     async def run_stream_loop(self, ctx: SessionContext, scenario_name: str) -> None:
         try:
             while ctx.engine.status == "running" and ctx.engine.pending_steps:
                 ctx.engine.step()
-                await ctx.broadcast_state()
+                await self.broadcast_for_caller(ctx.key)
                 if not ctx.engine.pending_steps or ctx.engine.status != "running":
                     break
                 delay = max(0.2, 0.9 / max(0.25, ctx.engine.speed))
                 await asyncio.sleep(delay)
             self.persist_if_completed(ctx, scenario_name)
-            await ctx.broadcast_state()
+            await self.broadcast_for_caller(ctx.key)
+        except asyncio.CancelledError:
+            pass
+
+    async def run_room_stream_loop(self, room: ClassroomRoom, scenario_name: str) -> None:
+        try:
+            while room.engine.status == "running" and room.engine.pending_steps:
+                room.engine.step()
+                await self.broadcast_room(room)
+                if not room.engine.pending_steps or room.engine.status != "running":
+                    break
+                delay = max(0.2, 0.9 / max(0.25, room.engine.speed))
+                await asyncio.sleep(delay)
+            if room.engine.status == "completed":
+                inst_ctx = self.auth_sessions.get(room.instructor_session_key) or self.guest_sessions.get(room.instructor_session_key)
+                owner_id = inst_ctx.current_owner_id if inst_ctx else None
+                state = room.engine.get_state()
+                self.repo.save_simulation_run(
+                    sim_id=state["simulation_id"],
+                    topology_id=room.engine.topology.id,
+                    scenario_name=scenario_name,
+                    risk_report=state["risk_report"],
+                    full_state=state,
+                    owner_id=owner_id,
+                )
+            await self.broadcast_room(room)
         except asyncio.CancelledError:
             pass
 
@@ -564,6 +769,21 @@ def get_session_ctx(
     return rt.get_session(ws_key)
 
 
+def get_active_scope(ctx: SessionContext = Depends(get_session_ctx)) -> ActiveContext:
+    rt = get_runtime()
+    room, role = rt.classroom.get_caller_room(ctx.key)
+    return ActiveContext(caller_key=ctx.key, caller_ctx=ctx, room=room, role=role)
+
+
+def require_instructor_or_solo(scope: ActiveContext = Depends(get_active_scope)) -> ActiveContext:
+    if scope.is_blind_trainee:
+        raise HTTPException(
+            status_code=403,
+            detail="Azione non consentita in modalità Blind SOC (Trainee): riservata all'Instructor.",
+        )
+    return scope
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     rt = get_runtime()
@@ -573,8 +793,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Enterprise Cyber Range API (SORINT Lab Model)",
-    version="2.1.0",
-    description="Interactive Infrastructure, Cyber Attack Simulation, SOC & Defense Center, Academy, and Risk Analysis API.",
+    version="3.0.0",
+    description="Interactive Infrastructure, Cyber Attack Simulation, Blind SOC Classroom, Alert Fatigue, Collateral Containment & Risk Analysis API.",
     lifespan=lifespan,
 )
 
@@ -583,7 +803,7 @@ app.add_middleware(
     allow_origins=_build_allowed_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Session-Id"],
+    allow_headers=["Authorization", "Content-Type", "X-Session-Id", "X-Instructor-Key"],
 )
 
 _DOCS_CSP = (
@@ -739,7 +959,7 @@ async def restore_sync_state(user: Dict[str, Any] = Depends(require_user)) -> Di
     await ctx.cancel_stream()
     ctx.current_owner_id = user["id"]
     ctx.engine.load_topology(ws["topology"])
-    await ctx.broadcast_state()
+    await rt.broadcast_for_caller(ctx.key)
     return {
         "restored": True,
         "active_tab": ws["active_tab"],
@@ -757,12 +977,15 @@ def health() -> Dict[str, Any]:
     default_ctx = rt.guest_sessions.get("default")
     return {
         "status": "ok",
+        "version": "3.0.0",
         "database": "postgresql" if rt.repo._use_postgres else "sqlite",
         "require_auth": _require_auth_enabled(),
         "docs_enabled": _docs_enabled(),
+        "rate_limit_scale": _rate_limit_scale(),
         "active_sessions": len(rt.auth_sessions) + len(rt.guest_sessions),
         "active_auth_sessions": len(rt.auth_sessions),
         "active_guest_sessions": len(rt.guest_sessions),
+        "active_classrooms": len(rt.classroom.rooms),
         "active_simulation_id": default_ctx.engine.simulation_id if default_ctx else None,
         "active_topology_id": default_ctx.engine.topology.id if default_ctx else None,
         "attacks_count": len(ATTACK_CATALOG),
@@ -785,24 +1008,24 @@ def public_overview() -> Dict[str, Any]:
         links["api_docs"] = "/docs"
     return {
         "platform": "Enterprise Cyber Range — SORINT.lab MSP Simulation Platform",
-        "version": "2.1.0",
+        "version": "3.0.0",
         "docs_enabled": docs_on,
         "description": (
             "Piattaforma interattiva didattica e tecnica per modellare infrastrutture Managed IT Services "
-            "multi-tenant (SORINT.lab model), simulare catene di attacco informatico e testare risposte SOC/SOAR."
+            "multi-tenant (SORINT.lab model), simulare catene di attacco informatico e condurre esercitazioni Blind SOC."
         ),
         "access_policy": {
             "require_auth": _require_auth_enabled(),
             "guest_mode_enabled": not _require_auth_enabled(),
-            "session_isolation": "Isolated auth (user:<id>) & guest (sess:<id>) workspace pools; single-use WS tickets",
+            "session_isolation": "Isolated auth (user:<id>) & guest (sess:<id>) pools; Blind SOC classrooms; single-use WS tickets",
         },
         "modules": [
             {"id": "dashboard", "name": "Dashboard Operativa", "summary": "KPI infrastruttura, stato difese, vulnerabilità simulate, alert SOC e risk score."},
             {"id": "network-lab", "name": "Enterprise Network Lab", "summary": f"Editor visuale tipo Packet Tracer con {len(DEVICE_CATALOG)} template dispositivi, VLAN, firewall ACL, routing L2/L3 e multi-tenant MSP."},
             {"id": "attack-sim", "name": "Simulatore Attacchi & Kill Chain", "summary": f"Motore deterministico con {len(ATTACK_CATALOG)} tecniche MITRE ATT&CK, {len(PREBUILT_ATTACK_CHAINS)} attack chain pronte, builder custom e live streaming WebSocket."},
-            {"id": "soc-defense", "name": "SOC & Defense Center", "summary": f"Alert triage SIEM, isolamento host, blocchi firewall, scansioni vulnerabilità, SOAR containment, {len(ref_topo.defenses)} controlli difesa e comparatore Config A vs B."},
+            {"id": "soc-defense", "name": "SOC & Defense Center", "summary": f"Alert triage TP/FP, Alert Fatigue configurabile, contenimento reversibile con danni collaterali, modalità aula Blind SOC e {len(ref_topo.defenses)} controlli difesa."},
             {"id": "academy", "name": "Cybersecurity Academy", "summary": "Moduli guidati, drill investigativi interattivi su topologia reale e quiz con storico."},
-            {"id": "risk-impact", "name": "Risk & Impact Analysis", "summary": "Valutazione esecutiva esposizione multi-tenant, impatto SLA MSP, perdite stimate (Monte Carlo 1.000 run) e raccomandazioni prioritizzate."},
+            {"id": "risk-impact", "name": "Risk & Impact Analysis", "summary": "Valutazione esecutiva esposizione multi-tenant, SLA Tenant, costi collaterali, Monte Carlo 1.000 run ed export Debriefing Report."},
         ],
         "counts": {
             "device_templates": len(DEVICE_CATALOG),
@@ -858,10 +1081,10 @@ def about_page() -> HTMLResponse:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Enterprise Cyber Range — Panoramica Piattaforma (SORINT.lab MSP Model)</title>
-  <meta name="description" content="Panoramica tecnica pubblica di Enterprise Cyber Range: simulatore infrastrutture MSP multi-tenant, Network Lab L2/L3, Attack Simulation MITRE ATT&amp;CK, SOC/SOAR Defense Center e Academy." />
+  <meta name="description" content="Panoramica tecnica pubblica di Enterprise Cyber Range: simulatore infrastrutture MSP multi-tenant, Blind SOC d'aula, Alert Fatigue, Network Lab L2/L3 e SOC/SOAR Defense Center." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Enterprise Cyber Range — SORINT.lab MSP Simulation Platform" />
-  <meta property="og:description" content="Piattaforma interattiva multi-tenant per simulare architetture aziendali, attacchi informatici avanzati e difese SOC/SOAR." />
+  <meta property="og:title" content="Enterprise Cyber Range v3.0 — SORINT.lab MSP Simulation Platform" />
+  <meta property="og:description" content="Piattaforma interattiva multi-tenant con modalità Blind SOC d'aula, Alert Fatigue, danni collaterali reversibili ed export Debriefing." />
   <style>
     :root {{ color-scheme: dark; }}
     body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #020617; color: #e2e8f0; line-height: 1.6; }}
@@ -890,10 +1113,10 @@ def about_page() -> HTMLResponse:
       <div>
         <span class="badge">SORINT.lab Reference Model</span>
         <span class="badge">MSP Multi-Tenant Simulation</span>
-        <span class="badge">Security-Hardened v2.1</span>
+        <span class="badge">Security-Hardened v3.0 — Blind SOC &amp; Classroom Edition</span>
       </div>
       <h1>Enterprise Cyber Range — MSP Simulation Platform</h1>
-      <p>Piattaforma interattiva per progettare topologie aziendali realistiche, simulare kill chain MITRE ATT&amp;CK con prerequisiti tecnici reali L2/L3/VLAN/Firewall e testare contromisure SOC/SOAR.</p>
+      <p>Piattaforma interattiva per progettare topologie aziendali realistiche, simulare kill chain MITRE ATT&amp;CK con prerequisiti tecnici reali L2/L3/VLAN/Firewall ed eseguire esercitazioni Blind SOC d'aula con Alert Fatigue e analisi danni collaterali.</p>
       <div class="actions">
         <a class="btn btn-primary" href="/">Apri l'Applicazione Interattiva</a>
         <a class="btn btn-secondary" href="/api/public/overview">JSON Pubblico (/api/public/overview)</a>
@@ -905,11 +1128,11 @@ def about_page() -> HTMLResponse:
       <h2>Le 6 Sezioni della Piattaforma</h2>
       <div class="grid">
         <div class="card"><h3>1. Dashboard Operativa</h3><p>Panoramica real-time di dispositivi, server attivi, segmenti di rete, posture difensiva, alert SOC e punteggio di rischio.</p></div>
-        <div class="card"><h3>2. Enterprise Network Lab</h3><p>Canvas visuale drag-and-drop con {len(DEVICE_CATALOG)} template di dispositivi, configurazione IP/Subnet/VLAN/ACL/Routing e verifica raggiungibilità reale.</p></div>
+        <div class="card"><h3>2. Enterprise Network Lab</h3><p>Canvas visuale drag-and-drop con {len(DEVICE_CATALOG)} template di dispositivi, configurazione IP/Subnet/VLAN/ACL/Routing e verifica raggiungibilità reale (modalità sola lettura in Blind SOC).</p></div>
         <div class="card"><h3>3. Attack Simulation</h3><p>{len(ATTACK_CATALOG)} attacchi singoli e {len(PREBUILT_ATTACK_CHAINS)} attack chain pronte (oltre a chain custom) eseguibili in modalità Run All, Step-by-Step o Live Streaming WebSocket.</p></div>
-        <div class="card"><h3>4. SOC &amp; Defense Center</h3><p>Correlazione alert SIEM, isolamento host, blocco regole NGFW, disable account, vulnerabilità, containment SOAR e comparatore A/B tra preset Standard e Hardened.</p></div>
+        <div class="card"><h3>4. SOC &amp; Defense Center</h3><p>Correlazione alert SIEM, triage TP/FP con Alert Fatigue configurabile, isolamento e rollback reversibile con calcolo danni collaterali, containment SOAR e Blind SOC Debriefing.</p></div>
         <div class="card"><h3>5. Cybersecurity Academy</h3><p>Moduli formativi su multi-tenancy MSP, Kill Chain e Zero Trust con drill investigativi e quiz valutati.</p></div>
-        <div class="card"><h3>6. Risk &amp; Impact Analysis</h3><p>Analisi impatto finanziario stimato, rischio SLA verso clienti tenant e raccomandazioni di hardening ordinate per efficacia.</p></div>
+        <div class="card"><h3>6. Risk &amp; Impact Analysis</h3><p>Analisi impatto finanziario stimato, stato SLA multi-tenant, costi da contenimento errato, Monte Carlo ed export Report Markdown/JSON.</p></div>
       </div>
     </section>
 
@@ -928,8 +1151,8 @@ def about_page() -> HTMLResponse:
     </section>
 
     <section>
-      <h2>Architettura di Accesso e Isolamento Multi-Utente</h2>
-      <p>La piattaforma supporta sia <strong>Modalità Ospite</strong> immediata con workspace isolato lato server per browser (<code>X-Session-Id</code>), sia <strong>Account &amp; Cloud Sync</strong> autenticato tramite Bearer token persistito su PostgreSQL/SQLite. I canali WebSocket usano ticket monouso opachi emessi via <code>POST /api/ws/ticket</code> (TTL 20s, zero JWT in URL), con pool di sessione separati per utenti autenticati e ospiti, header di sicurezza HTTP (CSP, X-Frame-Options, nosniff, HSTS) e rate limiting proxy-aware.</p>
+      <h2>Architettura di Accesso, Blind SOC e Isolamento Multi-Utente</h2>
+      <p>La piattaforma supporta sia <strong>Modalità Ospite</strong> immediata con workspace isolato lato server per browser (<code>X-Session-Id</code>), sia <strong>Account &amp; Cloud Sync</strong> autenticato su PostgreSQL/SQLite, sia stanze d'aula <strong>Blind SOC</strong> (<code>/api/classroom/*</code>) con enforcement anti-spoiler server-side. I canali WebSocket usano ticket monouso opachi emessi via <code>POST /api/ws/ticket</code> (TTL 20s, zero JWT in URL), header di sicurezza HTTP e rate limiting proxy-aware scalabile (<code>RATE_LIMIT_SCALE</code>).</p>
     </section>
   </main>
 </body>
@@ -938,11 +1161,11 @@ def about_page() -> HTMLResponse:
 
 
 @app.get("/api/dashboard/summary")
-def dashboard_summary(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def dashboard_summary(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    owner_id = ctx.current_owner_id
-    state = ctx.engine.get_state()
-    topo = ctx.engine.topology
+    owner_id = scope.owner_id
+    state = rt.serialize_state_for_caller(scope.caller_key)
+    topo = scope.engine.topology
     def_engine = DefenseEngine(topo)
     mttd, mttr_factor, posture_score = def_engine.compute_timing_metrics()
 
@@ -965,8 +1188,8 @@ def dashboard_summary(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[st
         if d.status in (DeviceStatus.COMPROMISED, DeviceStatus.ENCRYPTED, DeviceStatus.DOWN)
     ])
     isolated_count = len([d for d in topo.devices if d.status == DeviceStatus.ISOLATED])
-    open_alerts = [a for a in ctx.engine.soc_engine.alerts if a.status in ("open", "investigating")]
-    open_incidents = [i for i in ctx.engine.soc_engine.incidents if i.status not in ("recovered",)]
+    open_alerts = [a for a in scope.engine.soc_engine.alerts if a.status in ("open", "investigating")]
+    open_incidents = [i for i in scope.engine.soc_engine.incidents if i.status not in ("recovered",)]
 
     return {
         "topology_id": topo.id,
@@ -986,16 +1209,163 @@ def dashboard_summary(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[st
         "simulated_vulnerabilities": sim_vulns,
         "available_attacks": len(ATTACK_CATALOG),
         "available_chains": len(PREBUILT_ATTACK_CHAINS) + len(rt.repo.list_custom_chains(owner_id=owner_id)),
-        "compromised_devices": compromised_count,
+        "compromised_devices": compromised_count if not scope.is_blind_trainee else 0,
         "isolated_devices": isolated_count,
         "open_alerts_count": len(open_alerts),
         "open_incidents_count": len(open_incidents),
-        "recent_alerts": [a.model_dump() for a in ctx.engine.soc_engine.alerts[:6]],
-        "recent_simulations": rt.repo.list_simulation_runs(limit=10, owner_id=owner_id),
+        "recent_alerts": state["alerts"][:6],
+        "recent_simulations": [] if scope.is_blind_trainee else rt.repo.list_simulation_runs(limit=10, owner_id=owner_id),
         "risk_report": state["risk_report"],
         "simulation_status": state["status"],
         "simulation_tick": state["tick"],
     }
+
+
+# =============================================================================
+# BLIND SOC CLASSROOM (INSTRUCTOR / TRAINEE ROOMS)
+# =============================================================================
+@app.post("/api/classroom/create")
+async def create_classroom(
+    req: ClassroomCreateRequest,
+    request: Request,
+    response: Response,
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "classroom_create", limit=10, window_seconds=60)
+    rt = get_runtime()
+    room = rt.classroom.create_room(
+        caller_key=scope.caller_key,
+        topology=scope.caller_ctx.engine.topology,
+        noise_level=scope.caller_ctx.engine.soc_engine.noise_level,
+        noise_seed=scope.caller_ctx.engine.soc_engine.noise_seed,
+        display_name=req.display_name,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    await rt.broadcast_room(room)
+    return {
+        "ok": True,
+        "room_code": room.room_code,
+        "instructor_key": room.instructor_key,
+        "role": "instructor",
+        "blind_active": room.blind_active,
+        "revealed": room.revealed,
+        "state": rt.serialize_state_for_caller(scope.caller_key),
+    }
+
+
+@app.post("/api/classroom/join")
+async def join_classroom(
+    req: ClassroomJoinRequest,
+    request: Request,
+    response: Response,
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    _enforce_rate_limit(request, "classroom_join", limit=20, window_seconds=60)
+    rt = get_runtime()
+    try:
+        room, role = rt.classroom.join_room(
+            caller_key=scope.caller_key,
+            room_code=req.room_code,
+            display_name=req.display_name,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    response.headers["Cache-Control"] = "no-store"
+    await rt.broadcast_room(room)
+    return {
+        "ok": True,
+        "room_code": room.room_code,
+        "role": role,
+        "blind_active": room.blind_active and not room.revealed,
+        "revealed": room.revealed,
+        "state": rt.serialize_state_for_caller(scope.caller_key),
+    }
+
+
+@app.post("/api/classroom/leave")
+async def leave_classroom(
+    response: Response,
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    old_room = scope.room
+    old_role = scope.role
+    member_keys = (
+        [old_room.instructor_session_key] + list(old_room.trainees.keys())
+        if old_room
+        else []
+    )
+    if old_room and old_role == "instructor":
+        await rt.cancel_room_stream(old_room.room_code)
+    rt.classroom.leave_room(scope.caller_key)
+    response.headers["Cache-Control"] = "no-store"
+
+    if old_room:
+        if old_role == "trainee":
+            await rt.broadcast_room(old_room)
+        else:
+            for k in member_keys:
+                if k != scope.caller_key:
+                    await rt.broadcast_for_caller(k)
+
+    await rt.broadcast_for_caller(scope.caller_key)
+    return {
+        "ok": True,
+        "role": "solo",
+        "state": rt.serialize_state_for_caller(scope.caller_key),
+    }
+
+
+@app.post("/api/classroom/reveal")
+async def reveal_classroom(
+    response: Response,
+    req: Optional[ClassroomRevealRequest] = None,
+    x_instructor_key: Optional[str] = Header(default=None, alias="X-Instructor-Key"),
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    room = scope.room
+    if not room and req and req.room_code:
+        room = rt.classroom.rooms.get(req.room_code.strip().upper())
+    if not room:
+        raise HTTPException(status_code=404, detail="Nessuna stanza Blind SOC attiva")
+
+    authorized = (scope.caller_key == room.instructor_session_key) or (
+        bool(x_instructor_key) and secrets.compare_digest(x_instructor_key or "", room.instructor_key)
+    )
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Solo l'Instructor può terminare e rivelare il Debriefing")
+
+    await rt.cancel_room_stream(room.room_code)
+    room.revealed = True
+    scorecard = compute_scorecard(room.engine)
+    room.engine._emit(
+        "summary",
+        Severity.LOW,
+        f"DEBRIEFING AVVIATO dall'Instructor: scenario reale sbloccato (Punteggio SOC {scorecard.score}/100 — {scorecard.grade}).",
+        details={"scorecard": scorecard.model_dump()},
+    )
+    response.headers["Cache-Control"] = "no-store"
+    await rt.broadcast_room(room)
+    return {
+        "ok": True,
+        "room_code": room.room_code,
+        "revealed": True,
+        "scorecard": scorecard.model_dump(),
+        "state": rt.serialize_state_for_caller(scope.caller_key),
+    }
+
+
+@app.get("/api/classroom/status")
+def classroom_status(
+    response: Response,
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return get_runtime().build_classroom_status(scope.caller_key)
 
 
 # =============================================================================
@@ -1032,10 +1402,10 @@ def list_attacks(
 
 
 @app.get("/api/catalog/chains")
-def list_chains(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def list_chains(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    owner_id = ctx.current_owner_id
-    custom = rt.repo.list_custom_chains(owner_id=owner_id)
+    owner_id = scope.owner_id
+    custom = [] if scope.is_blind_trainee else rt.repo.list_custom_chains(owner_id=owner_id)
     return {
         "prebuilt": [c.model_dump() for c in PREBUILT_ATTACK_CHAINS],
         "custom": [c.model_dump() for c in custom],
@@ -1044,21 +1414,21 @@ def list_chains(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any
 
 
 @app.post("/api/catalog/chains")
-def save_custom_chain(chain: AttackChain, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def save_custom_chain(chain: AttackChain, scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
     for step in chain.steps:
         if step.attack_id not in ATTACK_BY_ID:
             raise HTTPException(status_code=400, detail=f"Attacco sconosciuto nello step {step.step_order}: {step.attack_id}")
     if not chain.id:
         chain.id = f"custom-chain-{uuid.uuid4().hex[:6]}"
-    saved = rt.repo.save_custom_chain(chain, owner_id=ctx.current_owner_id)
+    saved = rt.repo.save_custom_chain(chain, owner_id=scope.owner_id)
     return {"ok": True, "chain": saved.model_dump()}
 
 
 @app.delete("/api/catalog/chains/{chain_id}")
-def delete_custom_chain(chain_id: str, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def delete_custom_chain(chain_id: str, scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
-    deleted = rt.repo.delete_custom_chain(chain_id, owner_id=ctx.current_owner_id)
+    deleted = rt.repo.delete_custom_chain(chain_id, owner_id=scope.owner_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Attack chain personalizzata non trovata")
     return {"ok": True}
@@ -1068,25 +1438,25 @@ def delete_custom_chain(chain_id: str, ctx: SessionContext = Depends(get_session
 # TOPOLOGIES & NETWORK LAB
 # =============================================================================
 @app.get("/api/topologies")
-def list_topologies(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def list_topologies(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
     rt = get_runtime()
-    owner_id = ctx.current_owner_id
-    return {"topologies": rt.repo.list_topologies(owner_id=owner_id), "active_id": ctx.engine.topology.id}
+    return {"topologies": rt.repo.list_topologies(owner_id=scope.owner_id), "active_id": scope.engine.topology.id}
 
 
 @app.get("/api/topologies/active")
-def get_active_topology(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    return {"topology": ctx.engine.topology.model_dump()}
+def get_active_topology(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    return {"topology": rt.serialize_state_for_caller(scope.caller_key)["topology"]}
 
 
 @app.post("/api/topologies")
 async def save_topology(
     topology: Topology,
     activate: bool = Query(default=True),
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    owner_id = ctx.current_owner_id
+    owner_id = scope.owner_id
     if not topology.id:
         topology.id = f"topo-{uuid.uuid4().hex[:8]}"
     if not topology.defenses:
@@ -1095,61 +1465,64 @@ async def save_topology(
     if owner_id:
         rt.repo.save_user_workspace(owner_id, "network-lab", saved)
     if activate:
-        await ctx.cancel_stream()
-        ctx.engine.load_topology(saved)
-        await ctx.broadcast_state()
+        await rt.cancel_scope_stream(scope)
+        scope.engine.load_topology(saved)
+        await rt.broadcast_scope(scope)
     return {"ok": True, "topology": saved.model_dump()}
 
 
 @app.put("/api/topologies/active")
 async def update_active_topology(
     topology: Topology,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     """Live update from Network Lab editor without necessarily resetting simulation ID."""
     rt = get_runtime()
-    await ctx.cancel_stream()
+    await rt.cancel_scope_stream(scope)
     if not topology.defenses:
-        topology.defenses = copy.deepcopy(ctx.engine.topology.defenses)
-    ctx.engine.load_topology(topology)
-    if ctx.current_owner_id:
-        rt.repo.save_user_workspace(ctx.current_owner_id, "network-lab", ctx.engine.topology)
-    await ctx.broadcast_state()
-    return {"ok": True, "topology": ctx.engine.topology.model_dump()}
+        topology.defenses = copy.deepcopy(scope.engine.topology.defenses)
+    scope.engine.load_topology(topology)
+    if scope.owner_id:
+        rt.repo.save_user_workspace(scope.owner_id, "network-lab", scope.engine.topology)
+    await rt.broadcast_scope(scope)
+    return {"ok": True, "topology": scope.engine.topology.model_dump()}
 
 
 @app.post("/api/topologies/load/{topology_id}")
-async def load_topology(topology_id: str, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def load_topology(topology_id: str, scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
     topo = rt.repo.load_topology(topology_id)
     if not topo:
         raise HTTPException(status_code=404, detail=f"Topologia '{topology_id}' non trovata")
-    await ctx.cancel_stream()
-    ctx.engine.load_topology(topo)
-    await ctx.broadcast_state()
-    return {"ok": True, "topology": ctx.engine.topology.model_dump(), "state": ctx.engine.get_state()}
+    await rt.cancel_scope_stream(scope)
+    scope.engine.load_topology(topo)
+    await rt.broadcast_scope(scope)
+    state = rt.serialize_state_for_caller(scope.caller_key)
+    return {"ok": True, "topology": state["topology"], "state": state}
 
 
 @app.post("/api/topologies/preset/{preset_name}")
-async def load_preset(preset_name: str, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def load_preset(preset_name: str, scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     if preset_name not in ("default", "protected"):
         raise HTTPException(status_code=400, detail="Preset valido: 'default' o 'protected'")
+    rt = get_runtime()
     topo = build_sorint_msp_topology(protected_preset=(preset_name == "protected"))
-    await ctx.cancel_stream()
-    ctx.engine.load_topology(topo)
-    await ctx.broadcast_state()
-    return {"ok": True, "topology": ctx.engine.topology.model_dump(), "state": ctx.engine.get_state()}
+    await rt.cancel_scope_stream(scope)
+    scope.engine.load_topology(topo)
+    await rt.broadcast_scope(scope)
+    state = rt.serialize_state_for_caller(scope.caller_key)
+    return {"ok": True, "topology": state["topology"], "state": state}
 
 
 @app.post("/api/topologies/{topology_id}/duplicate")
 def duplicate_topology(
     topology_id: str,
     body: Optional[DuplicateTopologyRequest] = None,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     rt = get_runtime()
-    if topology_id == ctx.engine.topology.id:
-        src = copy.deepcopy(ctx.engine.topology)
+    if topology_id == scope.engine.topology.id:
+        src = copy.deepcopy(scope.engine.topology)
     else:
         src = rt.repo.load_topology(topology_id)
     if not src:
@@ -1158,24 +1531,24 @@ def duplicate_topology(
     clone.id = f"topo-{uuid.uuid4().hex[:8]}"
     clone.is_preset = False
     clone.name = (body.name if body and body.name else f"Copia di {src.name}")
-    saved = rt.repo.save_topology(clone, owner_id=ctx.current_owner_id)
+    saved = rt.repo.save_topology(clone, owner_id=scope.owner_id)
     return {"ok": True, "topology": saved.model_dump()}
 
 
 @app.delete("/api/topologies/{topology_id}")
-def delete_topology(topology_id: str, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+def delete_topology(topology_id: str, scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
     rt = get_runtime()
     if topology_id in ("sorint-msp-default", "sorint-msp-protected"):
         raise HTTPException(status_code=400, detail="I preset di riferimento SORINT non possono essere eliminati")
-    deleted = rt.repo.delete_topology(topology_id, owner_id=ctx.current_owner_id)
+    deleted = rt.repo.delete_topology(topology_id, owner_id=scope.owner_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Topologia non trovata")
     return {"ok": True}
 
 
 @app.post("/api/network/reachability")
-def test_reachability(req: ReachabilityRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    ne = NetworkEngine(ctx.engine.topology)
+def test_reachability(req: ReachabilityRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    ne = NetworkEngine(scope.engine.topology)
     res = ne.check_reachability(
         req.source_id,
         req.target_id,
@@ -1190,11 +1563,11 @@ def test_reachability(req: ReachabilityRequest, ctx: SessionContext = Depends(ge
 # DEFENSES & CONFIG A vs CONFIG B COMPARATOR
 # =============================================================================
 @app.get("/api/defenses")
-def get_defenses(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    de = DefenseEngine(ctx.engine.topology)
+def get_defenses(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    de = DefenseEngine(scope.engine.topology)
     mttd, mttr_factor, posture = de.compute_timing_metrics()
     return {
-        "defenses": [d.model_dump() for d in ctx.engine.topology.defenses],
+        "defenses": [d.model_dump() for d in scope.engine.topology.defenses],
         "mttd_hours": mttd,
         "mttr_factor": mttr_factor,
         "posture_score": posture,
@@ -1205,10 +1578,11 @@ def get_defenses(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, An
 async def update_defense(
     defense_id: str,
     req: DefenseUpdateRequest,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
+    rt = get_runtime()
     updated = None
-    for topo in (ctx.engine.topology, ctx.engine.initial_topology):
+    for topo in (scope.engine.topology, scope.engine.initial_topology):
         for df in topo.defenses:
             if df.id == defense_id:
                 if req.enabled is not None:
@@ -1226,19 +1600,20 @@ async def update_defense(
                         rule.action = "deny" if req.enabled else "allow"
     if not updated:
         raise HTTPException(status_code=404, detail=f"Difesa '{defense_id}' non trovata")
-    ctx.engine.network_engine.refresh()
-    ctx.engine.defense_engine = DefenseEngine(ctx.engine.topology)
-    await ctx.broadcast_state()
-    return {"ok": True, "defense": updated.model_dump(), "defenses": [d.model_dump() for d in ctx.engine.topology.defenses]}
+    scope.engine.network_engine.refresh()
+    scope.engine.defense_engine = DefenseEngine(scope.engine.topology)
+    await rt.broadcast_scope(scope)
+    return {"ok": True, "defense": updated.model_dump(), "defenses": [d.model_dump() for d in scope.engine.topology.defenses]}
 
 
 @app.post("/api/defenses/apply-preset")
 async def apply_defense_preset(
     req: DefensePresetRequest,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
+    rt = get_runtime()
     hardened = (req.mode == "hardened")
-    for topo in (ctx.engine.topology, ctx.engine.initial_topology):
+    for topo in (scope.engine.topology, scope.engine.initial_topology):
         topo.defenses = default_defenses(protected_preset=hardened)
         for v in topo.vlans:
             if v.vlan_id in (100, 200):
@@ -1256,59 +1631,93 @@ async def apply_defense_preset(
             for rule in dev.firewall_rules:
                 if rule.id in ("FW-06", "FW-07"):
                     rule.action = "deny" if hardened else "allow"
-    ctx.engine.network_engine.refresh()
-    ctx.engine.defense_engine = DefenseEngine(ctx.engine.topology)
-    await ctx.broadcast_state()
-    return {"ok": True, "mode": req.mode, "defenses": [d.model_dump() for d in ctx.engine.topology.defenses]}
+    scope.engine.network_engine.refresh()
+    scope.engine.defense_engine = DefenseEngine(scope.engine.topology)
+    await rt.broadcast_scope(scope)
+    return {"ok": True, "mode": req.mode, "defenses": [d.model_dump() for d in scope.engine.topology.defenses]}
 
 
 @app.post("/api/simulation/compare")
 def compare_configurations(
     req: CompareConfigsRequest,
     request: Request,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_compare", limit=15, window_seconds=60)
     if req.attack_id not in ATTACK_BY_ID:
         raise HTTPException(status_code=404, detail=f"Attacco '{req.attack_id}' non trovato")
-    res: ComparisonResult = ctx.engine.compare_configurations(
+    res: ComparisonResult = scope.engine.compare_configurations(
         attack_id=req.attack_id,
         source_device_id=req.source_device_id,
         target_device_id=req.target_device_id,
         config_a_defenses=req.config_a_defenses,
         config_b_defenses=req.config_b_defenses,
     )
-    return res.model_dump()
+    payload = res.model_dump()
+    scope.engine.last_comparison = payload
+    return payload
 
 
 # =============================================================================
-# SIMULATION ENGINE CONTROLS
+# SIMULATION ENGINE CONTROLS & REPORT EXPORT
 # =============================================================================
 @app.get("/api/simulation/state")
-def get_simulation_state(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    return ctx.engine.get_state()
+def get_simulation_state(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    return get_runtime().serialize_state_for_caller(scope.caller_key)
 
 
 @app.get("/api/simulation/runs")
 def get_simulation_runs(
     limit: int = 20,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
-    return {"runs": get_runtime().repo.list_simulation_runs(limit=limit, owner_id=ctx.current_owner_id)}
+    if scope.is_blind_trainee:
+        return {"runs": []}
+    return {"runs": get_runtime().repo.list_simulation_runs(limit=limit, owner_id=scope.owner_id)}
+
+
+@app.get("/api/simulation/report/export")
+def export_simulation_report(
+    format: str = Query(default="json", pattern="^(json|md)$"),
+    scope: ActiveContext = Depends(get_active_scope),
+):
+    if scope.is_blind_trainee:
+        raise HTTPException(
+            status_code=403,
+            detail="Export report completo bloccato in modalità Blind SOC fino al Debriefing dell'Instructor.",
+        )
+    report = build_incident_report_payload(scope.engine, room=scope.room)
+    sim_id = report["simulation_id"]
+    if format == "md":
+        md = render_incident_report_markdown(report)
+        return Response(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="incident-report-{sim_id}.md"',
+                "Cache-Control": "no-store",
+            },
+        )
+    return JSONResponse(
+        content=report,
+        headers={
+            "Content-Disposition": f'attachment; filename="incident-report-{sim_id}.json"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.post("/api/simulation/start-attack")
 async def start_attack(
     req: StartAttackRequest,
     request: Request,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_start", limit=25, window_seconds=60)
     rt = get_runtime()
-    owner_id = ctx.current_owner_id
-    await ctx.cancel_stream()
-    ctx.engine.speed = req.speed
-    prep = ctx.engine.prepare_single_attack(
+    await rt.cancel_scope_stream(scope)
+    scope.engine.speed = req.speed
+    prep = scope.engine.prepare_single_attack(
         req.attack_id, req.source_device_id, req.target_device_id, reset_first=req.reset_first
     )
     if not prep.get("ok"):
@@ -1316,175 +1725,252 @@ async def start_attack(
 
     attack_name = ATTACK_BY_ID[req.attack_id].name
     if req.mode == "run":
-        state = ctx.engine.run_all()
-        rt.persist_if_completed(ctx, attack_name, owner_id=owner_id)
-        await ctx.broadcast_state()
-        return state
+        scope.engine.run_all()
+        if not scope.room:
+            rt.persist_if_completed(scope.caller_ctx, attack_name, owner_id=scope.owner_id)
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
     elif req.mode == "step":
-        ctx.engine.status = "paused"
-        state = ctx.engine.step()
-        rt.persist_if_completed(ctx, attack_name, owner_id=owner_id)
-        await ctx.broadcast_state()
-        return state
+        scope.engine.status = "paused"
+        scope.engine.step()
+        if not scope.room:
+            rt.persist_if_completed(scope.caller_ctx, attack_name, owner_id=scope.owner_id)
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
     else:
-        ctx.engine.status = "running"
-        await ctx.broadcast_state()
-        ctx.stream_task = asyncio.create_task(rt.run_stream_loop(ctx, attack_name))
-        return ctx.engine.get_state()
+        scope.engine.status = "running"
+        await rt.broadcast_scope(scope)
+        if scope.room:
+            rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
+                rt.run_room_stream_loop(scope.room, attack_name)
+            )
+        else:
+            scope.caller_ctx.stream_task = asyncio.create_task(rt.run_stream_loop(scope.caller_ctx, attack_name))
+        return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/start-chain")
 async def start_chain(
     req: StartChainRequest,
     request: Request,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(require_instructor_or_solo),
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_start", limit=25, window_seconds=60)
     rt = get_runtime()
-    owner_id = ctx.current_owner_id
-    await ctx.cancel_stream()
-    ctx.engine.speed = req.speed
+    await rt.cancel_scope_stream(scope)
+    scope.engine.speed = req.speed
 
     chain: Optional[AttackChain] = req.custom_chain
     if not chain and req.chain_id:
-        all_chains = PREBUILT_ATTACK_CHAINS + rt.repo.list_custom_chains(owner_id=owner_id)
+        all_chains = PREBUILT_ATTACK_CHAINS + rt.repo.list_custom_chains(owner_id=scope.owner_id)
         chain = next((c for c in all_chains if c.id == req.chain_id), None)
     if not chain:
         raise HTTPException(status_code=404, detail="Attack Chain non trovata o non fornita")
 
-    prep = ctx.engine.prepare_attack_chain(chain, reset_first=req.reset_first)
+    prep = scope.engine.prepare_attack_chain(chain, reset_first=req.reset_first)
     if not prep.get("ok"):
         raise HTTPException(status_code=400, detail=prep.get("error", "Errore preparazione catena"))
 
     if req.mode == "run":
-        state = ctx.engine.run_all()
-        rt.persist_if_completed(ctx, chain.name, owner_id=owner_id)
-        await ctx.broadcast_state()
-        return state
+        scope.engine.run_all()
+        if not scope.room:
+            rt.persist_if_completed(scope.caller_ctx, chain.name, owner_id=scope.owner_id)
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
     elif req.mode == "step":
-        ctx.engine.status = "paused"
-        state = ctx.engine.step()
-        rt.persist_if_completed(ctx, chain.name, owner_id=owner_id)
-        await ctx.broadcast_state()
-        return state
+        scope.engine.status = "paused"
+        scope.engine.step()
+        if not scope.room:
+            rt.persist_if_completed(scope.caller_ctx, chain.name, owner_id=scope.owner_id)
+        await rt.broadcast_scope(scope)
+        return rt.serialize_state_for_caller(scope.caller_key)
     else:
-        ctx.engine.status = "running"
-        await ctx.broadcast_state()
-        ctx.stream_task = asyncio.create_task(rt.run_stream_loop(ctx, chain.name))
-        return ctx.engine.get_state()
+        scope.engine.status = "running"
+        await rt.broadcast_scope(scope)
+        if scope.room:
+            rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
+                rt.run_room_stream_loop(scope.room, chain.name)
+            )
+        else:
+            scope.caller_ctx.stream_task = asyncio.create_task(rt.run_stream_loop(scope.caller_ctx, chain.name))
+        return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/step")
-async def step_simulation(request: Request, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def step_simulation(
+    request: Request,
+    scope: ActiveContext = Depends(require_instructor_or_solo),
+) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
     rt = get_runtime()
-    if ctx.engine.pending_steps and ctx.engine.status in ("idle", "paused", "running"):
-        ctx.engine.status = "paused"
-    state = ctx.engine.step()
+    if scope.engine.pending_steps and scope.engine.status in ("idle", "paused", "running"):
+        scope.engine.status = "paused"
+    scope.engine.step()
     scenario_name = (
-        ATTACK_BY_ID[ctx.engine.current_attack_id].name
-        if ctx.engine.current_attack_id in ATTACK_BY_ID
-        else (ctx.engine.current_chain_id or "Simulazione Step-by-Step")
+        ATTACK_BY_ID[scope.engine.current_attack_id].name
+        if scope.engine.current_attack_id in ATTACK_BY_ID
+        else (scope.engine.current_scenario_name or scope.engine.current_chain_id or "Simulazione Step-by-Step")
     )
-    rt.persist_if_completed(ctx, scenario_name, owner_id=ctx.current_owner_id)
-    await ctx.broadcast_state()
-    return state
+    if not scope.room:
+        rt.persist_if_completed(scope.caller_ctx, scenario_name, owner_id=scope.owner_id)
+    await rt.broadcast_scope(scope)
+    return rt.serialize_state_for_caller(scope.caller_key)
 
 
-async def _play_ctx(rt: AppRuntime, ctx: SessionContext) -> Dict[str, Any]:
-    if not ctx.engine.pending_steps:
-        return ctx.engine.get_state()
-    ctx.engine.status = "running"
+async def _play_scope(rt: AppRuntime, scope: ActiveContext) -> Dict[str, Any]:
+    if not scope.engine.pending_steps:
+        return rt.serialize_state_for_caller(scope.caller_key)
+    scope.engine.status = "running"
     scenario_name = (
-        ATTACK_BY_ID[ctx.engine.current_attack_id].name
-        if ctx.engine.current_attack_id in ATTACK_BY_ID
-        else (ctx.engine.current_chain_id or "Attack Chain")
+        ATTACK_BY_ID[scope.engine.current_attack_id].name
+        if scope.engine.current_attack_id in ATTACK_BY_ID
+        else (scope.engine.current_scenario_name or scope.engine.current_chain_id or "Attack Chain")
     )
-    await ctx.cancel_stream()
-    ctx.stream_task = asyncio.create_task(rt.run_stream_loop(ctx, scenario_name))
-    return ctx.engine.get_state()
+    await rt.cancel_scope_stream(scope)
+    if scope.room:
+        rt.room_stream_tasks[scope.room.room_code] = asyncio.create_task(
+            rt.run_room_stream_loop(scope.room, scenario_name)
+        )
+    else:
+        scope.caller_ctx.stream_task = asyncio.create_task(rt.run_stream_loop(scope.caller_ctx, scenario_name))
+    return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/play")
-async def play_simulation(request: Request, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def play_simulation(
+    request: Request,
+    scope: ActiveContext = Depends(require_instructor_or_solo),
+) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
-    return await _play_ctx(get_runtime(), ctx)
+    return await _play_scope(get_runtime(), scope)
 
 
 @app.post("/api/simulation/pause")
-async def pause_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    await ctx.cancel_stream()
-    state = ctx.engine.pause()
-    await ctx.broadcast_state()
-    return state
+async def pause_simulation(scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
+    rt = get_runtime()
+    await rt.cancel_scope_stream(scope)
+    scope.engine.pause()
+    await rt.broadcast_scope(scope)
+    return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/resume")
-async def resume_simulation(request: Request, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
+async def resume_simulation(
+    request: Request,
+    scope: ActiveContext = Depends(require_instructor_or_solo),
+) -> Dict[str, Any]:
     _enforce_rate_limit(request, "sim_step", limit=60, window_seconds=60)
-    return await _play_ctx(get_runtime(), ctx)
+    return await _play_scope(get_runtime(), scope)
 
 
 @app.post("/api/simulation/stop")
-async def stop_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    await ctx.cancel_stream()
-    state = ctx.engine.stop()
-    await ctx.broadcast_state()
-    return state
+async def stop_simulation(scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
+    rt = get_runtime()
+    await rt.cancel_scope_stream(scope)
+    scope.engine.stop()
+    await rt.broadcast_scope(scope)
+    return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.post("/api/simulation/reset")
-async def reset_simulation(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    await ctx.cancel_stream()
-    ctx.engine.reset()
-    state = ctx.engine.get_state()
-    await ctx.broadcast_state()
-    return state
+async def reset_simulation(scope: ActiveContext = Depends(require_instructor_or_solo)) -> Dict[str, Any]:
+    rt = get_runtime()
+    await rt.cancel_scope_stream(scope)
+    scope.engine.reset()
+    await rt.broadcast_scope(scope)
+    return rt.serialize_state_for_caller(scope.caller_key)
 
 
 @app.put("/api/simulation/speed")
-async def set_simulation_speed(req: SpeedRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    ctx.engine.speed = req.speed
-    await ctx.broadcast_state()
-    return {"ok": True, "speed": ctx.engine.speed}
+async def set_simulation_speed(
+    req: SpeedRequest,
+    scope: ActiveContext = Depends(require_instructor_or_solo),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    scope.engine.speed = req.speed
+    await rt.broadcast_scope(scope)
+    return {"ok": True, "speed": scope.engine.speed}
 
 
 # =============================================================================
-# SOC & DEFENSE CENTER
+# SOC & DEFENSE CENTER (TRIAGE, ALERT FATIGUE, COLLATERAL DAMAGE & ROLLBACK)
 # =============================================================================
 @app.get("/api/soc/overview")
-def soc_overview(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    topo = ctx.engine.topology
+def soc_overview(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    topo = scope.engine.topology
     compromised = [
         d.model_dump() for d in topo.devices
         if d.status in (DeviceStatus.COMPROMISED, DeviceStatus.ENCRYPTED, DeviceStatus.DOWN, DeviceStatus.DEGRADED, DeviceStatus.ISOLATED)
     ]
-    return {
-        "alerts": [a.model_dump() for a in ctx.engine.soc_engine.alerts],
-        "incidents": [i.model_dump() for i in ctx.engine.soc_engine.incidents],
-        "system_logs": ctx.engine.soc_engine.system_logs[:150],
+    raw = {
+        "alerts": [a.model_dump() for a in scope.engine.soc_engine.alerts],
+        "incidents": [i.model_dump() for i in scope.engine.soc_engine.incidents],
+        "system_logs": scope.engine.soc_engine.system_logs[:150],
         "affected_devices": compromised,
         "defenses": [d.model_dump() for d in topo.defenses],
+        "noise_level": None if scope.is_blind_trainee else scope.engine.soc_engine.noise_level,
+        "collateral_events": [c.model_dump() for c in scope.engine.soc_engine.collateral_events],
     }
+    return sanitize_soc_overview_for_trainee(raw) if scope.is_blind_trainee else raw
+
+
+@app.post("/api/soc/noise")
+async def configure_soc_noise(
+    req: NoiseConfigRequest,
+    scope: ActiveContext = Depends(require_instructor_or_solo),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.configure_noise(req.noise_level, seed=req.seed, tick=scope.engine.tick)
+    await rt.broadcast_scope(scope)
+    return {**res, "state": rt.serialize_state_for_caller(scope.caller_key)}
+
+
+@app.post("/api/soc/alerts/{alert_id}/triage")
+async def triage_soc_alert(
+    alert_id: str,
+    req: AlertTriageRequest,
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.triage_alert(
+        alert_id=alert_id,
+        action=req.action,
+        actor=scope.actor_label,
+        note=req.note,
+        tick=scope.engine.tick,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res["message"])
+    if scope.is_blind_trainee:
+        res["alert"] = sanitize_alert_for_trainee(res["alert"])
+    await rt.broadcast_scope(scope)
+    return res
 
 
 @app.post("/api/soc/incidents")
-async def open_incident(req: OpenIncidentRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    inc = ctx.engine.soc_engine.open_incident(req.title, req.alert_ids, severity=req.severity)
-    await ctx.broadcast_state()
-    return {"ok": True, "incident": inc.model_dump()}
+async def open_incident(req: OpenIncidentRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    inc = scope.engine.soc_engine.open_incident(req.title, req.alert_ids, severity=req.severity)
+    inc_dict = inc.model_dump()
+    if scope.is_blind_trainee:
+        inc_dict["mitre_techniques"] = []
+    await rt.broadcast_scope(scope)
+    return {"ok": True, "incident": inc_dict}
 
 
 @app.patch("/api/soc/alerts/{alert_id}")
 async def update_alert(
     alert_id: str,
     req: AlertStatusRequest,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.update_alert_status(alert_id, req.status)
+    rt = get_runtime()
+    res = scope.engine.soc_engine.update_alert_status(alert_id, req.status)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res["message"])
-    await ctx.broadcast_state()
+    if scope.is_blind_trainee:
+        res["alert"] = sanitize_alert_for_trainee(res["alert"])
+    await rt.broadcast_scope(scope)
     return res
 
 
@@ -1492,77 +1978,135 @@ async def update_alert(
 async def update_incident(
     incident_id: str,
     req: IncidentStatusRequest,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.update_incident_status(incident_id, req.status, req.note)
+    rt = get_runtime()
+    res = scope.engine.soc_engine.update_incident_status(incident_id, req.status, req.note)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res["message"])
-    await ctx.broadcast_state()
+    if scope.is_blind_trainee:
+        res["incident"]["mitre_techniques"] = []
+    await rt.broadcast_scope(scope)
     return res
 
 
 @app.post("/api/soc/actions/isolate")
-async def soc_isolate(req: IsolateDeviceRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.isolate_device(req.device_id, tick=ctx.engine.tick)
+async def soc_isolate(req: IsolateDeviceRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.isolate_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res["message"])
-    ctx.engine.network_engine.refresh()
-    ctx.engine._emit("soc_action", Severity.MEDIUM, res["message"], target_id=req.device_id)
-    await ctx.broadcast_state()
+    scope.engine.network_engine.refresh()
+    scope.engine._emit("soc_action", Severity.MEDIUM, res["message"], target_id=req.device_id)
+    if res.get("collateral_damage"):
+        scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"], target_id=req.device_id)
+    await rt.broadcast_scope(scope)
+    return res
+
+
+@app.post("/api/soc/unisolate")
+@app.post("/api/soc/actions/unisolate")
+async def soc_unisolate(req: IsolateDeviceRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.unisolate_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res["message"])
+    scope.engine.network_engine.refresh()
+    scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
+    await rt.broadcast_scope(scope)
     return res
 
 
 @app.post("/api/soc/actions/block")
-async def soc_block(req: BlockTrafficRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.block_communication(
-        req.firewall_id or "ngfw-01", req.src_cidr, req.dst_cidr, req.port, tick=ctx.engine.tick
+async def soc_block(req: BlockTrafficRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.block_communication(
+        req.firewall_id or "ngfw-01", req.src_cidr, req.dst_cidr, req.port, tick=scope.engine.tick, actor=scope.actor_label
     )
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res["message"])
-    ctx.engine.network_engine.refresh()
-    ctx.engine._emit("soc_action", Severity.MEDIUM, res["message"])
-    await ctx.broadcast_state()
+    scope.engine.network_engine.refresh()
+    scope.engine._emit("soc_action", Severity.MEDIUM, res["message"])
+    if res.get("collateral_damage"):
+        scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"])
+    await rt.broadcast_scope(scope)
+    return res
+
+
+@app.post("/api/soc/unblock-ngfw")
+@app.post("/api/soc/actions/unblock")
+async def soc_unblock(req: UnblockRuleRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.unblock_communication(
+        rule_id=req.rule_id, firewall_id=req.firewall_id, tick=scope.engine.tick, actor=scope.actor_label
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res["message"])
+    scope.engine.network_engine.refresh()
+    scope.engine._emit("recovery", Severity.LOW, res["message"])
+    await rt.broadcast_scope(scope)
     return res
 
 
 @app.post("/api/soc/actions/disable-account")
 async def soc_disable_account(
     req: DisableAccountRequest,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.disable_account(req.device_id, req.username, tick=ctx.engine.tick)
+    rt = get_runtime()
+    res = scope.engine.soc_engine.disable_account(req.device_id, req.username, tick=scope.engine.tick, actor=scope.actor_label)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res["message"])
-    ctx.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.device_id)
-    await ctx.broadcast_state()
+    scope.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.device_id)
+    if res.get("collateral_damage"):
+        scope.engine._emit("collateral_damage", Severity.HIGH, res["collateral_damage"]["summary"], target_id=req.device_id)
+    await rt.broadcast_scope(scope)
+    return res
+
+
+@app.post("/api/soc/enable-account")
+@app.post("/api/soc/actions/enable-account")
+async def soc_enable_account(
+    req: DisableAccountRequest,
+    scope: ActiveContext = Depends(get_active_scope),
+) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.enable_account(req.device_id, req.username, tick=scope.engine.tick, actor=scope.actor_label)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res["message"])
+    scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
+    await rt.broadcast_scope(scope)
     return res
 
 
 @app.post("/api/soc/actions/scan")
-async def soc_vuln_scan(req: VulnScanRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.run_vulnerability_scan(req.target_device_id, tick=ctx.engine.tick)
-    ctx.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.target_device_id)
-    await ctx.broadcast_state()
+async def soc_vuln_scan(req: VulnScanRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.run_vulnerability_scan(req.target_device_id, tick=scope.engine.tick)
+    scope.engine._emit("soc_action", Severity.LOW, res["message"], target_id=req.target_device_id)
+    await rt.broadcast_scope(scope)
     return res
 
 
 @app.post("/api/soc/actions/soar-contain")
-async def soc_soar_contain(ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.run_soar_containment(tick=ctx.engine.tick)
-    ctx.engine.network_engine.refresh()
-    ctx.engine._emit("soc_action", Severity.HIGH, res["message"])
-    await ctx.broadcast_state()
+async def soc_soar_contain(scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.run_soar_containment(tick=scope.engine.tick)
+    scope.engine.network_engine.refresh()
+    scope.engine._emit("soc_action", Severity.HIGH, res["message"])
+    await rt.broadcast_scope(scope)
     return res
 
 
 @app.post("/api/soc/actions/restore")
-async def soc_restore(req: RestoreDeviceRequest, ctx: SessionContext = Depends(get_session_ctx)) -> Dict[str, Any]:
-    res = ctx.engine.soc_engine.restore_device(req.device_id, tick=ctx.engine.tick)
+async def soc_restore(req: RestoreDeviceRequest, scope: ActiveContext = Depends(get_active_scope)) -> Dict[str, Any]:
+    rt = get_runtime()
+    res = scope.engine.soc_engine.restore_device(req.device_id, tick=scope.engine.tick, actor=scope.actor_label)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=res["message"])
-    ctx.engine.network_engine.refresh()
-    ctx.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
-    await ctx.broadcast_state()
+    scope.engine.network_engine.refresh()
+    scope.engine._emit("recovery", Severity.LOW, res["message"], target_id=req.device_id)
+    await rt.broadcast_scope(scope)
     return res
 
 
@@ -1618,10 +2162,14 @@ def quiz_progress(
 def get_risk_report(
     request: Request,
     seed: int = 42,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "risk_report", limit=25, window_seconds=60)
-    report = ctx.engine.risk_engine.calculate_report(ctx.engine.simulation_id, seed=seed)
+    report = scope.engine.risk_engine.calculate_report(
+        scope.engine.simulation_id,
+        seed=seed,
+        collateral_events=scope.engine.soc_engine.collateral_events,
+    )
     return report.model_dump()
 
 
@@ -1632,11 +2180,11 @@ def get_risk_report(
 def issue_websocket_ticket(
     request: Request,
     response: Response,
-    ctx: SessionContext = Depends(get_session_ctx),
+    scope: ActiveContext = Depends(get_active_scope),
 ) -> Dict[str, Any]:
     _enforce_rate_limit(request, "ws_ticket", limit=30, window_seconds=60)
     rt = get_runtime()
-    ticket = rt.issue_ws_ticket(ctx.key)
+    ticket = rt.issue_ws_ticket(scope.caller_key)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     return {"ticket": ticket, "expires_in": rt.WS_TICKET_TTL_SECONDS}
@@ -1663,14 +2211,14 @@ async def simulation_websocket(
     ctx = rt.get_session(ws_key)
     await ctx.ws_manager.connect(websocket)
     try:
-        await websocket.send_json({"type": "simulation_state", "data": ctx.engine.get_state()})
+        await websocket.send_json({"type": "simulation_state", "data": rt.serialize_state_for_caller(ws_key)})
         while True:
             raw = await websocket.receive_text()
             ctx.touch()
             if raw == "ping":
                 await websocket.send_json({"type": "pong"})
             elif raw == "get_state":
-                await websocket.send_json({"type": "simulation_state", "data": ctx.engine.get_state()})
+                await websocket.send_json({"type": "simulation_state", "data": rt.serialize_state_for_caller(ws_key)})
     except WebSocketDisconnect:
         ctx.ws_manager.disconnect(websocket)
     except Exception:

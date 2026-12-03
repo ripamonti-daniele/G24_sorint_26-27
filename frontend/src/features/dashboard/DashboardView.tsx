@@ -16,7 +16,8 @@ import { EChart } from '../../components/EChart';
 import { useCyberStore } from '../../store/useCyberStore';
 
 export const DashboardView: React.FC = () => {
-  const { dashboard, simState, setActiveTab } = useCyberStore();
+  const { dashboard, simState, setActiveTab, classroom } = useCyberStore();
+  const isBlindTrainee = Boolean(classroom?.role === 'trainee' && !classroom.revealed);
 
   const devices = simState?.topology.devices || [];
   const defenses = simState?.topology.defenses || [];
@@ -131,13 +132,23 @@ export const DashboardView: React.FC = () => {
             <Network className="w-4 h-4 text-cyan-400" />
             Apri Network Lab
           </button>
-          <button
-            onClick={() => setActiveTab('simulator')}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white shadow-lg shadow-cyan-950/50"
-          >
-            <Crosshair className="w-4 h-4" />
-            Avvia Simulazione Attacco
-          </button>
+          {isBlindTrainee ? (
+            <button
+              onClick={() => setActiveTab('soc')}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-white shadow-lg shadow-amber-950/50"
+            >
+              <ShieldAlert className="w-4 h-4" />
+              Apri SOC Console (Blind Mode)
+            </button>
+          ) : (
+            <button
+              onClick={() => setActiveTab('simulator')}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white shadow-lg shadow-cyan-950/50"
+            >
+              <Crosshair className="w-4 h-4" />
+              Avvia Simulazione Attacco
+            </button>
+          )}
         </div>
       </div>
 
@@ -309,16 +320,20 @@ export const DashboardView: React.FC = () => {
         <div className="p-4 rounded-xl bg-[#0b1220] border border-slate-800">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-semibold text-white">Ultime Simulazioni Eseguite</h2>
-            <button
-              onClick={() => setActiveTab('simulator')}
-              className="text-xs text-cyan-400 hover:underline"
-            >
-              Nuova Simulazione →
-            </button>
+            {!isBlindTrainee && (
+              <button
+                onClick={() => setActiveTab('simulator')}
+                className="text-xs text-cyan-400 hover:underline"
+              >
+                Nuova Simulazione →
+              </button>
+            )}
           </div>
           {dashboard.recent_simulations.length === 0 ? (
             <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg">
-              Nessuna simulazione completata ancora salvata nel database. Avvia un attacco o una catena dal Simulatore.
+              {isBlindTrainee
+                ? 'In attesa di eventi dalla sessione Blind SOC orchestrata dall’Instructor.'
+                : 'Nessuna simulazione completata ancora salvata nel database. Avvia un attacco o una catena dal Simulatore.'}
             </div>
           ) : (
             <div className="overflow-x-auto">

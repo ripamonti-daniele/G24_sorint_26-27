@@ -115,6 +115,7 @@ const NetworkLabInner: React.FC = () => {
     simState,
     deviceCatalog,
     topologies,
+    classroom,
     saveTopologyToLab,
     loadPreset,
     applySimState,
@@ -123,6 +124,7 @@ const NetworkLabInner: React.FC = () => {
     setToast,
     setError,
   } = useCyberStore();
+  const isReadOnly = Boolean(classroom?.role === 'trainee' && !classroom.revealed);
 
   const reactFlowWrapper = useRef<HTMLDivElement | null>(null);
   const { screenToFlowPosition } = useReactFlow();
@@ -222,18 +224,18 @@ const NetworkLabInner: React.FC = () => {
 
   const onNodeDragStop = useCallback(
     async (_: unknown, node: Node) => {
-      if (!topology) return;
+      if (!topology || isReadOnly) return;
       const updatedDevices = topology.devices.map((d) =>
         d.id === node.id ? { ...d, x: Math.round(node.position.x), y: Math.round(node.position.y) } : d
       );
       await saveTopologyToLab({ ...topology, devices: updatedDevices });
     },
-    [topology, saveTopologyToLab]
+    [topology, isReadOnly, saveTopologyToLab]
   );
 
   const onConnect = useCallback(
     async (conn: Connection) => {
-      if (!topology || !conn.source || !conn.target || conn.source === conn.target) return;
+      if (!topology || isReadOnly || !conn.source || !conn.target || conn.source === conn.target) return;
       const exists = topology.links.some(
         (l) =>
           (l.source === conn.source && l.target === conn.target) ||
@@ -336,6 +338,7 @@ const NetworkLabInner: React.FC = () => {
   const onDrop = useCallback(
     async (event: React.DragEvent) => {
       event.preventDefault();
+      if (isReadOnly) return;
       const raw = event.dataTransfer.getData('application/cyber-device');
       if (!raw) return;
       const tpl = JSON.parse(raw) as DeviceTemplate;
@@ -460,8 +463,9 @@ const NetworkLabInner: React.FC = () => {
             <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
             <select
               value={topology.id}
+              disabled={isReadOnly}
               onChange={(e) => handleLoadTopology(e.target.value)}
-              className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 text-xs max-w-[240px]"
+              className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 text-xs max-w-[240px] disabled:opacity-60"
             >
               {topologies.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -471,29 +475,37 @@ const NetworkLabInner: React.FC = () => {
             </select>
           </div>
 
-          <button
-            onClick={handleSaveTopology}
-            className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold"
-          >
-            <Save className="w-3.5 h-3.5" /> Salva
-          </button>
+          {isReadOnly ? (
+            <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+              SOLA LETTURA (BLIND SOC)
+            </span>
+          ) : (
+            <>
+              <button
+                onClick={handleSaveTopology}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold"
+              >
+                <Save className="w-3.5 h-3.5" /> Salva
+              </button>
 
-          <button
-            onClick={() => {
-              setSaveName(`Copia di ${topology.name}`);
-              setShowSaveAsModal(true);
-            }}
-            className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs"
-          >
-            <Copy className="w-3.5 h-3.5" /> Duplica / Salva con nome
-          </button>
+              <button
+                onClick={() => {
+                  setSaveName(`Copia di ${topology.name}`);
+                  setShowSaveAsModal(true);
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs"
+              >
+                <Copy className="w-3.5 h-3.5" /> Duplica / Salva con nome
+              </button>
 
-          <button
-            onClick={handleCreateBlank}
-            className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs"
-          >
-            <FilePlus2 className="w-3.5 h-3.5" /> Nuova Rete Vuota
-          </button>
+              <button
+                onClick={handleCreateBlank}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" /> Nuova Rete Vuota
+              </button>
+            </>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -517,12 +529,14 @@ const NetworkLabInner: React.FC = () => {
             <Activity className="w-3.5 h-3.5" /> Test Raggiungibilità L2/L3
           </button>
 
-          <button
-            onClick={() => setActiveTab('simulator')}
-            className="flex items-center gap-1 px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold"
-          >
-            <Play className="w-3.5 h-3.5" /> Avvia Simulazione
-          </button>
+          {!isReadOnly && (
+            <button
+              onClick={() => setActiveTab('simulator')}
+              className="flex items-center gap-1 px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold"
+            >
+              <Play className="w-3.5 h-3.5" /> Avvia Simulazione
+            </button>
+          )}
         </div>
       </div>
 
@@ -538,13 +552,15 @@ const NetworkLabInner: React.FC = () => {
             </span>
             <select
               value={selectedEdge.link_type}
+              disabled={isReadOnly}
               onChange={(e) => {
+                if (isReadOnly) return;
                 const links = topology.links.map((l) =>
                   l.id === selectedEdge.id ? { ...l, link_type: e.target.value } : l
                 );
                 saveTopologyToLab({ ...topology, links });
               }}
-              className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-xs"
+              className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-xs disabled:opacity-60"
             >
               <option value="ethernet">ethernet</option>
               <option value="trunk">trunk</option>
@@ -557,7 +573,9 @@ const NetworkLabInner: React.FC = () => {
               <span className="text-slate-400">VLANs:</span>
               <input
                 value={selectedEdge.vlan_ids.join(',')}
+                disabled={isReadOnly}
                 onChange={(e) => {
+                  if (isReadOnly) return;
                   const vIds = e.target.value
                     .split(',')
                     .map((s) => parseInt(s.trim(), 10))
@@ -567,34 +585,38 @@ const NetworkLabInner: React.FC = () => {
                   );
                   saveTopologyToLab({ ...topology, links });
                 }}
-                className="w-28 px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 font-mono"
+                className="w-28 px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 font-mono disabled:opacity-60"
               />
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => {
-                const links = topology.links.map((l) =>
-                  l.id === selectedEdge.id ? { ...l, active: !l.active } : l
-                );
-                saveTopologyToLab({ ...topology, links });
-              }}
-              className={`px-2 py-0.5 rounded font-semibold ${
-                selectedEdge.active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-700 text-slate-300'
-              }`}
-            >
-              {selectedEdge.active ? 'Link Attivo' : 'Link Disattivo'}
-            </button>
-            <button
-              onClick={() => {
-                const links = topology.links.filter((l) => l.id !== selectedEdge.id);
-                saveTopologyToLab({ ...topology, links });
-                setSelectedEdgeId(null);
-              }}
-              className="px-2 py-0.5 rounded bg-red-500/20 text-red-300 hover:bg-red-500/30 flex items-center gap-1"
-            >
-              <Trash2 className="w-3 h-3" /> Elimina Link
-            </button>
+            {!isReadOnly && (
+              <>
+                <button
+                  onClick={() => {
+                    const links = topology.links.map((l) =>
+                      l.id === selectedEdge.id ? { ...l, active: !l.active } : l
+                    );
+                    saveTopologyToLab({ ...topology, links });
+                  }}
+                  className={`px-2 py-0.5 rounded font-semibold ${
+                    selectedEdge.active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  {selectedEdge.active ? 'Link Attivo' : 'Link Disattivo'}
+                </button>
+                <button
+                  onClick={() => {
+                    const links = topology.links.filter((l) => l.id !== selectedEdge.id);
+                    saveTopologyToLab({ ...topology, links });
+                    setSelectedEdgeId(null);
+                  }}
+                  className="px-2 py-0.5 rounded bg-red-500/20 text-red-300 hover:bg-red-500/30 flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" /> Elimina Link
+                </button>
+              </>
+            )}
             <button onClick={() => setSelectedEdgeId(null)} className="text-slate-400 hover:text-white">
               ✕
             </button>
@@ -605,7 +627,8 @@ const NetworkLabInner: React.FC = () => {
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left Device Library Palette */}
-        <div className="w-60 shrink-0 border-r border-slate-800 bg-[#070e1b] flex flex-col">
+        {!isReadOnly && (
+          <div className="w-60 shrink-0 border-r border-slate-800 bg-[#070e1b] flex flex-col">
           <div className="p-2.5 border-b border-slate-800 space-y-2">
             <div className="text-xs font-bold text-slate-200 flex items-center justify-between">
               <span>Libreria Dispositivi</span>
@@ -665,6 +688,7 @@ const NetworkLabInner: React.FC = () => {
             Trascina per aggiungere • Trascina tra i pin per collegare
           </div>
         </div>
+        )}
 
         {/* Center React Flow Canvas */}
         <div
@@ -672,7 +696,7 @@ const NetworkLabInner: React.FC = () => {
           className="flex-1 relative bg-[#050911]"
           onDragOver={(e) => {
             e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
+            e.dataTransfer.dropEffect = isReadOnly ? 'none' : 'move';
           }}
           onDrop={onDrop}
         >
@@ -680,6 +704,8 @@ const NetworkLabInner: React.FC = () => {
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
+            nodesDraggable={!isReadOnly}
+            nodesConnectable={!isReadOnly}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onNodeDragStop={onNodeDragStop}
@@ -730,12 +756,15 @@ const NetworkLabInner: React.FC = () => {
             allDevices={topology.devices}
             vlans={topology.vlans}
             tenants={topology.tenants}
+            readOnly={isReadOnly}
             onChange={(updated) => {
+              if (isReadOnly) return;
               const devices = topology.devices.map((d) => (d.id === updated.id ? updated : d));
               const tenants = Array.from(new Set([...topology.tenants, updated.tenant_id]));
               saveTopologyToLab({ ...topology, devices, tenants });
             }}
             onDelete={(devId) => {
+              if (isReadOnly) return;
               const devices = topology.devices.filter((d) => d.id !== devId);
               const links = topology.links.filter((l) => l.source !== devId && l.target !== devId);
               saveTopologyToLab({ ...topology, devices, links });
@@ -769,13 +798,15 @@ const NetworkLabInner: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2">
                     <button
+                      disabled={isReadOnly}
                       onClick={() => {
+                        if (isReadOnly) return;
                         const vlans = topology.vlans.map((item, i) =>
                           i === idx ? { ...item, isolated: !item.isolated } : item
                         );
                         saveTopologyToLab({ ...topology, vlans });
                       }}
-                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border disabled:opacity-60 ${
                         v.isolated
                           ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                           : 'bg-slate-800 text-slate-400 border-slate-700'
@@ -783,22 +814,25 @@ const NetworkLabInner: React.FC = () => {
                     >
                       {v.isolated ? 'Isolata' : 'Inter-VLAN Aperta'}
                     </button>
-                    <button
-                      onClick={() =>
-                        saveTopologyToLab({
-                          ...topology,
-                          vlans: topology.vlans.filter((_, i) => i !== idx),
-                        })
-                      }
-                      className="text-slate-500 hover:text-red-400"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {!isReadOnly && (
+                      <button
+                        onClick={() =>
+                          saveTopologyToLab({
+                            ...topology,
+                            vlans: topology.vlans.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-slate-500 hover:text-red-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
             </div>
 
+            {!isReadOnly && (
             <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 grid grid-cols-5 gap-2 text-xs">
               <input
                 type="number"
@@ -843,6 +877,7 @@ const NetworkLabInner: React.FC = () => {
                 + Aggiungi
               </button>
             </div>
+            )}
           </div>
         </div>
       )}

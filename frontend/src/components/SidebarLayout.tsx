@@ -1,10 +1,12 @@
-import React from 'react';
+import React, { lazy, Suspense, useState } from 'react';
 import {
   Activity,
   BarChart3,
   BookOpen,
   Cloud,
   Crosshair,
+  Eye,
+  GraduationCap,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -17,12 +19,17 @@ import {
   ShieldAlert,
   StepForward,
   User,
+  Users,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useCyberStore } from '../store/useCyberStore';
 import type { ActiveTab } from '../types/cyber';
+
+const ClassroomModal = lazy(() =>
+  import('./ClassroomModal').then((m) => ({ default: m.ClassroomModal }))
+);
 
 const NAV_ITEMS: { id: ActiveTab; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'dashboard', label: 'Dashboard', sub: 'Panoramica Live', icon: LayoutDashboard },
@@ -52,10 +59,23 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
     syncNow,
     logoutUser,
     openAuthScreen,
+    classroom,
+    leaveRoom,
+    revealRoom,
   } = useCyberStore();
+
+  const [showClassroom, setShowClassroom] = useState(false);
+
+  const isInRoom = Boolean(classroom && classroom.role !== 'solo' && classroom.room_code);
+  const isBlindTrainee = Boolean(classroom?.role === 'trainee' && !classroom.revealed);
+  const isInstructor = classroom?.role === 'instructor';
 
   const openAlerts = dashboard?.open_alerts_count ?? 0;
   const compromised = dashboard?.compromised_devices ?? 0;
+
+  const visibleNavItems = isBlindTrainee
+    ? NAV_ITEMS.filter((item) => item.id !== 'simulator')
+    : NAV_ITEMS;
 
   const handleQuickReset = async () => {
     try {
@@ -115,7 +135,7 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
 
           {/* Navigation */}
           <nav className="p-2.5 space-y-1">
-            {NAV_ITEMS.map((item) => {
+            {visibleNavItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
@@ -142,6 +162,39 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
               );
             })}
           </nav>
+
+          {/* Blind SOC Classroom Trigger */}
+          <div className="px-2.5 pb-2">
+            <button
+              onClick={() => setShowClassroom(true)}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-left transition ${
+                isBlindTrainee
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 hover:bg-amber-500/20'
+                  : isInRoom
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/20'
+                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <GraduationCap className="w-4 h-4 shrink-0 text-cyan-400" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold truncate">
+                    {isInRoom ? `Aula ${classroom?.room_code}` : 'Modalità Aula (Blind SOC)'}
+                  </div>
+                  <div className="text-[9px] text-slate-400 truncate">
+                    {isBlindTrainee
+                      ? 'Trainee • Vista Difensiva Blind'
+                      : isInstructor
+                      ? `Instructor • ${classroom?.trainees?.length ?? 0} trainee`
+                      : classroom?.revealed
+                      ? 'Debriefing Sbloccato'
+                      : 'Crea / Entra in stanza condivisa'}
+                  </div>
+                </div>
+              </div>
+              <Users className="w-3.5 h-3.5 shrink-0 opacity-75" />
+            </button>
+          </div>
         </div>
 
         {/* Bottom Live Posture Mini Summary */}
@@ -239,30 +292,67 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
               </span>
             </div>
 
-            <div className="hidden md:flex items-center gap-1 bg-slate-900/90 p-0.5 rounded-md border border-slate-800">
+            {!isBlindTrainee && (
+              <div className="hidden md:flex items-center gap-1 bg-slate-900/90 p-0.5 rounded-md border border-slate-800">
+                <button
+                  onClick={() => loadPreset('default')}
+                  className={`px-2 py-1 rounded text-[11px] font-medium transition ${
+                    simState?.topology.id === 'sorint-msp-default'
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Carica topologia iniziale Lab Baseline (difese minime)"
+                >
+                  Lab Baseline
+                </button>
+                <button
+                  onClick={() => loadPreset('protected')}
+                  className={`px-2 py-1 rounded text-[11px] font-medium transition ${
+                    simState?.topology.id === 'sorint-msp-protected'
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Carica topologia Hardened MSP (tutte le 16 difese attive)"
+                >
+                  Hardened MSP
+                </button>
+              </div>
+            )}
+
+            {isBlindTrainee && (
+              <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-[11px] font-bold text-amber-300">
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>BLIND SOC — TRAINEE MODE</span>
+                <button
+                  onClick={() => void leaveRoom()}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-slate-900/80 hover:bg-red-500/20 text-[10px] font-semibold text-slate-200 border border-slate-700"
+                  title="Esci dalla stanza e torna al tuo lab"
+                >
+                  Esci
+                </button>
+              </div>
+            )}
+
+            {isInstructor && !classroom?.revealed && (
               <button
-                onClick={() => loadPreset('default')}
-                className={`px-2 py-1 rounded text-[11px] font-medium transition ${
-                  simState?.topology.id === 'sorint-msp-default'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-                title="Carica topologia iniziale Lab Baseline (difese minime)"
+                onClick={() => void revealRoom()}
+                className="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-semibold text-emerald-300"
+                title="Concludi blind mode e mostra pagella & incident report"
               >
-                Lab Baseline
+                <Eye className="w-3.5 h-3.5" />
+                <span>Reveal Debriefing ({classroom?.room_code})</span>
               </button>
+            )}
+
+            {isInRoom && classroom?.revealed && (
               <button
-                onClick={() => loadPreset('protected')}
-                className={`px-2 py-1 rounded text-[11px] font-medium transition ${
-                  simState?.topology.id === 'sorint-msp-protected'
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-                title="Carica topologia Hardened MSP (tutte le 16 difese attive)"
+                onClick={() => setActiveTab('soc')}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-[11px] font-bold text-emerald-300"
               >
-                Hardened MSP
+                <Eye className="w-3.5 h-3.5" />
+                <span>DEBRIEFING PRONTO</span>
               </button>
-            </div>
+            )}
           </div>
 
           {/* Right Live Simulation Controls & WS Status */}
@@ -284,7 +374,7 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
               </span>
             </div>
 
-            {(simState?.pending_steps ?? 0) > 0 && (
+            {!isBlindTrainee && (simState?.pending_steps ?? 0) > 0 && (
               <div className="flex items-center gap-1">
                 <button
                   onClick={handlePlayPause}
@@ -303,14 +393,16 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
               </div>
             )}
 
-            <button
-              onClick={handleQuickReset}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium"
-              title="Ripristina lo stato iniziale della topologia"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Reset</span>
-            </button>
+            {!isBlindTrainee && (
+              <button
+                onClick={handleQuickReset}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium"
+                title="Ripristina lo stato iniziale della topologia"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Reset</span>
+              </button>
+            )}
 
             <div
               className={`flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-mono border ${
@@ -350,6 +442,9 @@ export const SidebarLayout: React.FC<{ children: React.ReactNode }> = ({ childre
         {/* Main Scrollable Viewport */}
         <main className="flex-1 overflow-auto p-4">{children}</main>
       </div>
+      <Suspense fallback={null}>
+        {showClassroom && <ClassroomModal onClose={() => setShowClassroom(false)} />}
+      </Suspense>
     </div>
   );
 };

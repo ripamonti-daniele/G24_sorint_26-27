@@ -1,5 +1,5 @@
 """
-Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 12 + API/WS)
+Enterprise Cyber Range - Comprehensive End-to-End Test Suite (TEST 1 - TEST 26)
 """
 from __future__ import annotations
 import os
@@ -824,3 +824,337 @@ def test_21_enable_docs_toggle_and_about_consistency(monkeypatch):
         monkeypatch.setenv("ENABLE_DOCS", "true")
         assert client.get("/docs").status_code == 200
         assert client.get("/api/public/overview").json()["docs_enabled"] is True
+
+
+def test_22_blind_soc_classroom_anti_spoiler_and_reveal():
+    """Verify Blind SOC classroom creation, Trainee 403 guards, anti-spoiler sanitization, and Instructor reveal scorecard."""
+    with TestClient(api_main.app) as client:
+        inst_hdr = {"X-Session-Id": "inst_room_test22"}
+        tr_hdr = {"X-Session-Id": "trainee_room_test22"}
+
+        # 1. Instructor creates room
+        c_res = client.post("/api/classroom/create", json={"display_name": "Prof. Rossi"}, headers=inst_hdr)
+        assert c_res.status_code == 200
+        assert "no-store" in c_res.headers.get("cache-control", "")
+        c_data = c_res.json()
+        room_code = c_data["room_code"]
+        assert room_code.startswith("SRN-")
+        assert len(c_data["instructor_key"]) >= 16
+        assert c_data["role"] == "instructor"
+        assert c_data["blind_active"] is True
+        assert c_data["revealed"] is False
+
+        # 2. Trainee joins room
+        j_res = client.post(
+            "/api/classroom/join",
+            json={"room_code": room_code, "display_name": "Analyst Luca"},
+            headers=tr_hdr,
+        )
+        assert j_res.status_code == 200
+        j_data = j_res.json()
+        assert j_data["role"] == "trainee"
+        assert j_data["blind_active"] is True
+        assert j_data["revealed"] is False
+
+        # 3. Instructor starts SQLi attack in sync run mode
+        atk_res = client.post(
+            "/api/simulation/start-attack",
+            json={
+                "attack_id": "sqli",
+                "source_device_id": "internet",
+                "target_device_id": "web-dmz",
+                "mode": "run",
+                "speed": 2.0,
+            },
+            headers=inst_hdr,
+        )
+        assert atk_res.status_code == 200
+
+        # 4. Pre-reveal Trainee is strictly blocked (403) from offensive, topology, noise, compare, export, and reveal routes
+        assert client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=tr_hdr,
+        ).status_code == 403
+        assert client.post("/api/simulation/step", headers=tr_hdr).status_code == 403
+        assert client.post("/api/simulation/reset", headers=tr_hdr).status_code == 403
+        assert client.post("/api/soc/noise", json={"noise_level": "high"}, headers=tr_hdr).status_code == 403
+        assert client.post("/api/defenses/apply-preset", json={"mode": "hardened"}, headers=tr_hdr).status_code == 403
+        assert client.post(
+            "/api/simulation/compare",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz"},
+            headers=tr_hdr,
+        ).status_code == 403
+        assert client.get("/api/simulation/report/export?format=json", headers=tr_hdr).status_code == 403
+        assert client.post("/api/classroom/reveal", json={"room_code": room_code}, headers=tr_hdr).status_code == 403
+
+        # 5. Pre-reveal Trainee state & SOC overview MUST be sanitized against spoilers
+        tr_state = client.get("/api/simulation/state", headers=tr_hdr).json()
+        assert tr_state["classroom"]["role"] == "trainee"
+        assert tr_state["classroom"]["revealed"] is False
+        assert tr_state["current_attack_id"] is None
+        assert tr_state["current_chain_id"] is None
+        assert len(tr_state["alerts"]) >= 1
+        for al in tr_state["alerts"]:
+            assert "is_false_positive" not in al
+            assert "is_detection" not in al
+            assert al["mitre_id"] is None
+            assert all("attack" not in str(i).lower() for i in al["iocs"])
+            assert "SQL Injection" not in al["title"]
+            assert "SQL Injection" not in al["description"]
+        for ev in tr_state["events"]:
+            assert ev["attack_id"] is None
+            assert ev["mitre_id"] is None
+
+        # 6. Trainee performs triage and containment
+        first_alert_id = tr_state["alerts"][0]["id"]
+        tri_res = client.post(
+            f"/api/soc/alerts/{first_alert_id}/triage",
+            json={"action": "escalated_tp", "note": "Attività anomala verso DMZ Web"},
+            headers=tr_hdr,
+        )
+        assert tri_res.status_code == 200
+        assert "is_false_positive" not in tri_res.json()["alert"]
+
+        iso_res = client.post("/api/soc/actions/isolate", json={"device_id": "web-dmz"}, headers=tr_hdr)
+        assert iso_res.status_code == 200
+
+        # 7. Instructor reveals debriefing & scorecard
+        rev_res = client.post("/api/classroom/reveal", json={"room_code": room_code}, headers=inst_hdr)
+        assert rev_res.status_code == 200
+        rev_data = rev_res.json()
+        assert rev_data["revealed"] is True
+        sc = rev_data["scorecard"]
+        assert 0 <= sc["score"] <= 100
+        assert sc["grade"] in {"Eccellente", "Buono", "Sufficiente", "Critico"}
+
+        # 8. Post-reveal unlocks full truth & report export for Trainee too
+        tr_after = client.get("/api/simulation/state", headers=tr_hdr).json()
+        assert tr_after["classroom"]["revealed"] is True
+        assert tr_after["current_attack_id"] == "sqli"
+        assert any(a["is_false_positive"] is False for a in tr_after["alerts"])
+        exp_res = client.get("/api/simulation/report/export?format=json", headers=tr_hdr)
+        assert exp_res.status_code == 200
+
+
+def test_23_alert_fatigue_deterministic_noise_and_triage_scoring():
+    """Verify deterministic Alert Fatigue templates with evidence_hints, reset preservation, and triage scorecard metrics."""
+    with TestClient(api_main.app) as client:
+        hdr_a = {"X-Session-Id": "guest_noise_a"}
+        hdr_b = {"X-Session-Id": "guest_noise_b"}
+
+        # 1. Deterministic generation with identical seed
+        na = client.post("/api/soc/noise", json={"noise_level": "medium", "seed": 4242}, headers=hdr_a)
+        nb = client.post("/api/soc/noise", json={"noise_level": "medium", "seed": 4242}, headers=hdr_b)
+        assert na.status_code == 200
+        assert nb.status_code == 200
+        assert na.json()["generated_count"] >= 4
+        alerts_a = na.json()["state"]["alerts"]
+        alerts_b = nb.json()["state"]["alerts"]
+        assert [a["title"] for a in alerts_a] == [b["title"] for b in alerts_b]
+        assert all(a["is_false_positive"] is True for a in alerts_a)
+        assert all(isinstance(a["evidence_hints"], dict) and len(a["evidence_hints"]) >= 2 for a in alerts_a)
+
+        # 2. noise_level survives simulation reset
+        rst = client.post("/api/simulation/reset", headers=hdr_a).json()
+        assert rst["noise_level"] == "medium"
+
+        # 3. Classroom triage scorecard accuracy (TP escalated + FP dismissed)
+        inst_hdr = {"X-Session-Id": "inst_fatigue_23"}
+        tr_hdr = {"X-Session-Id": "tr_fatigue_23"}
+        room_code = client.post("/api/classroom/create", json={"display_name": "Trainer"}, headers=inst_hdr).json()["room_code"]
+        client.post("/api/classroom/join", json={"room_code": room_code, "display_name": "Blue1"}, headers=tr_hdr)
+
+        client.post("/api/soc/noise", json={"noise_level": "medium", "seed": 101}, headers=inst_hdr)
+        client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=inst_hdr,
+        )
+
+        # Instructor knows ground truth IDs; simulate Trainee triaging via clues
+        inst_alerts = client.get("/api/simulation/state", headers=inst_hdr).json()["alerts"]
+        tr_alerts = client.get("/api/simulation/state", headers=tr_hdr).json()["alerts"]
+        assert all("is_false_positive" not in a for a in tr_alerts)
+        assert all(len(a["evidence_hints"]) >= 1 for a in tr_alerts)
+
+        fp_id = next(a["id"] for a in inst_alerts if a["is_false_positive"] is True)
+        tp_id = next(a["id"] for a in inst_alerts if a["is_false_positive"] is False)
+
+        assert client.post(
+            f"/api/soc/alerts/{fp_id}/triage", json={"action": "investigating"}, headers=tr_hdr
+        ).status_code == 200
+        assert client.post(
+            f"/api/soc/alerts/{fp_id}/triage", json={"action": "dismissed_fp", "note": "Manutenzione programmata"}, headers=tr_hdr
+        ).status_code == 200
+        assert client.post(
+            f"/api/soc/alerts/{tp_id}/triage", json={"action": "escalated_tp", "note": "Payload anomalo confermato"}, headers=tr_hdr
+        ).status_code == 200
+
+        sc = client.post("/api/classroom/reveal", json={"room_code": room_code}, headers=inst_hdr).json()["scorecard"]
+        assert sc["false_positives_total"] >= 1
+        assert sc["true_positives_total"] >= 1
+        assert sc["fp_dismissed_correctly"] >= 1
+        assert sc["tp_escalated_or_contained"] >= 1
+
+
+def test_24_containment_collateral_damage_and_rollback():
+    """Verify healthy/shared dependency collateral impact + Tenant SLA calculation + reversible isolate/block/account rollback."""
+    with TestClient(api_main.app) as client:
+        hdr = {"X-Session-Id": "guest_collateral_24"}
+
+        # Baseline: zero collateral cost and all Tenant SLAs OK
+        base_risk = client.get("/api/risk/report", headers=hdr).json()
+        assert base_risk["collateral_downtime_cost_eur"] == 0.0
+        assert base_risk["tenant_sla_status"]["tenant-alpha"]["sla_ok"] is True
+
+        # 1. Isolate healthy core Domain Controller (dc-01) -> propagates collateral downtime across dependent workloads
+        iso_res = client.post("/api/soc/actions/isolate", json={"device_id": "dc-01"}, headers=hdr).json()
+        assert iso_res["ok"] is True
+        assert iso_res["collateral_damage"] is not None
+        assert iso_res["collateral_damage"]["was_healthy"] is True
+        assert len(iso_res["collateral_damage"]["affected_device_ids"]) >= 1
+
+        risk_after_iso = client.get("/api/risk/report", headers=hdr).json()
+        assert risk_after_iso["collateral_downtime_cost_eur"] > 0.0
+        assert len(risk_after_iso["collateral_events"]) >= 1
+        assert any(s["impact_source"] in {"collateral", "mixed"} for s in risk_after_iso["service_rows"])
+        assert any(v["collateral_affected"] is True for v in risk_after_iso["tenant_sla_status"].values())
+
+        # Rollback via /api/soc/unisolate -> restores devices and clears collateral cost
+        uniso = client.post("/api/soc/unisolate", json={"device_id": "dc-01"}, headers=hdr).json()
+        assert uniso["ok"] is True
+        risk_after_uniso = client.get("/api/risk/report", headers=hdr).json()
+        assert risk_after_uniso["collateral_downtime_cost_eur"] == 0.0
+        assert risk_after_uniso["collateral_events"][-1]["reverted"] is True
+
+        # 2. Blocking a single external attacker IP does NOT create false collateral damage,
+        #    while blocking a shared internal CIDR (10.0.0.0/8 -> 10.40.0.0/24) DOES.
+        ext_blk = client.post(
+            "/api/soc/actions/block",
+            json={"firewall_id": "ngfw-01", "src_cidr": "203.0.113.10", "dst_cidr": "10.30.0.10", "port": "443"},
+            headers=hdr,
+        ).json()
+        assert ext_blk["collateral_damage"] is None
+
+        int_blk = client.post(
+            "/api/soc/actions/block",
+            json={"firewall_id": "ngfw-01", "src_cidr": "10.0.0.0/8", "dst_cidr": "10.40.0.0/24", "port": "*"},
+            headers=hdr,
+        ).json()
+        assert int_blk["collateral_damage"] is not None
+        rule_id = int_blk["rule"]["id"]
+
+        unblk = client.post("/api/soc/unblock-ngfw", json={"firewall_id": "ngfw-01", "rule_id": rule_id}, headers=hdr).json()
+        assert unblk["ok"] is True
+
+        # 3. Disabling an account on healthy core AD/DC emits collateral damage; re-enabling reverts it
+        dis_res = client.post(
+            "/api/soc/actions/disable-account",
+            json={"device_id": "dc-01", "username": "svc_sql_spn"},
+            headers=hdr,
+        ).json()
+        assert dis_res["ok"] is True
+        en_res = client.post(
+            "/api/soc/enable-account",
+            json={"device_id": "dc-01", "username": "svc_sql_spn"},
+            headers=hdr,
+        ).json()
+        assert en_res["ok"] is True
+        final_risk = client.get("/api/risk/report", headers=hdr).json()
+        assert all(ev["reverted"] is True for ev in final_risk["collateral_events"])
+
+
+def test_25_classroom_rate_limit_scale_and_export_report(monkeypatch):
+    """Verify RATE_LIMIT_SCALE scales single-IP classroom limits, v3.0 metadata/health, and JSON/MD report export."""
+    monkeypatch.setenv("RATE_LIMIT_SCALE", "4.0")
+    with TestClient(api_main.app) as client:
+        health = client.get("/api/health").json()
+        assert health["version"] == "3.0.0"
+        assert health["rate_limit_scale"] == 4.0
+        assert client.get("/api/public/overview").json()["version"] == "3.0.0"
+        assert "v3.0" in client.get("/about").text
+
+        # With RATE_LIMIT_SCALE=4.0, /api/ws/ticket scales from 30 -> 120 req/60s from the same classroom NAT IP
+        nat_hdr = {"X-Session-Id": "guest_nat_lab_25", "X-Forwarded-For": "198.51.100.250"}
+        for _ in range(36):
+            r = client.post("/api/ws/ticket", headers=nat_hdr)
+            assert r.status_code == 200
+
+        # Run attack + noise + collateral and verify JSON & Markdown report exports
+        client.post("/api/soc/noise", json={"noise_level": "low", "seed": 77}, headers=nat_hdr)
+        client.post(
+            "/api/simulation/start-attack",
+            json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+            headers=nat_hdr,
+        )
+        client.post("/api/soc/actions/isolate", json={"device_id": "dc-01"}, headers=nat_hdr)
+
+        rep_json = client.get("/api/simulation/report/export?format=json", headers=nat_hdr)
+        assert rep_json.status_code == 200
+        assert "no-store" in rep_json.headers.get("cache-control", "")
+        payload = rep_json.json()
+        assert "risk_report" in payload
+        assert "scorecard" in payload
+        assert "timeline" in payload
+        assert len(payload["risk_report"]["collateral_events"]) >= 1
+
+        rep_md = client.get("/api/simulation/report/export?format=md", headers=nat_hdr)
+        assert rep_md.status_code == 200
+        assert "text/markdown" in rep_md.headers.get("content-type", "")
+        md_text = rep_md.text
+        assert "Enterprise Cyber Range" in md_text
+        assert "Scorecard" in md_text
+        assert "Danni Collaterali" in md_text
+
+
+def test_26_blind_soc_ws_sync_and_leave_isolation():
+    """Verify real-time Blind SOC WS broadcasts stay sanitized until Instructor reveal, and Trainee leave restores solo sandbox."""
+    with TestClient(api_main.app) as client:
+        inst_hdr = {"X-Session-Id": "inst_ws_26"}
+        tr_hdr = {"X-Session-Id": "tr_ws_26"}
+
+        room_code = client.post("/api/classroom/create", json={"display_name": "Instructor WS"}, headers=inst_hdr).json()["room_code"]
+        client.post("/api/classroom/join", json={"room_code": room_code, "display_name": "Trainee WS"}, headers=tr_hdr)
+
+        tk = client.post("/api/ws/ticket", headers=tr_hdr).json()["ticket"]
+        with client.websocket_connect(f"/ws/simulation/active?ticket={tk}") as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "simulation_state"
+            assert hello["data"]["classroom"]["role"] == "trainee"
+            assert hello["data"]["current_attack_id"] is None
+
+            # Instructor runs attack -> Trainee receives sanitized WS state push
+            client.post(
+                "/api/simulation/start-attack",
+                json={"attack_id": "sqli", "source_device_id": "internet", "target_device_id": "web-dmz", "mode": "run"},
+                headers=inst_hdr,
+            )
+            pushed = None
+            for _ in range(5):
+                msg = ws.receive_json()
+                if msg["data"]["alerts"]:
+                    pushed = msg["data"]
+                    break
+            assert pushed is not None
+            assert pushed["current_attack_id"] is None
+            assert all("is_false_positive" not in a and a["mitre_id"] is None for a in pushed["alerts"])
+
+            # Instructor reveals -> Trainee receives Debriefing WS update
+            client.post("/api/classroom/reveal", json={"room_code": room_code}, headers=inst_hdr)
+            revealed_msg = None
+            for _ in range(5):
+                msg = ws.receive_json()
+                if msg["data"]["classroom"]["revealed"] is True:
+                    revealed_msg = msg["data"]
+                    break
+            assert revealed_msg is not None
+            assert revealed_msg["current_attack_id"] == "sqli"
+            assert revealed_msg["classroom"]["scorecard"] is not None
+
+        # Trainee leaves classroom and returns to clean solo workspace
+        leave_res = client.post("/api/classroom/leave", headers=tr_hdr)
+        assert leave_res.status_code == 200
+        assert leave_res.json()["role"] == "solo"
+        assert client.get("/api/classroom/status", headers=tr_hdr).json()["role"] == "solo"
+        assert client.get("/api/classroom/status", headers=inst_hdr).json()["participants_count"] == 1

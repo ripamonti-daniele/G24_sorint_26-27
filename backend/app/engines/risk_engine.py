@@ -6,9 +6,10 @@ with a 1,000-iteration Monte Carlo cost distribution inspired by Five Nodes.
 """
 from __future__ import annotations
 import random
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 from app.engines.defense_engine import DefenseEngine
 from app.models.schemas import (
+    CollateralEvent,
     DeviceStatus,
     MonteCarloSummary,
     RiskAnalysisReport,
@@ -29,10 +30,20 @@ class RiskEngine:
     def __init__(self, topology: Topology):
         self.topology = topology
 
-    def calculate_report(self, simulation_id: str = "live", seed: int = 42) -> RiskAnalysisReport:
+    def calculate_report(
+        self,
+        simulation_id: str = "live",
+        seed: int = 42,
+        collateral_events: Optional[List[CollateralEvent]] = None,
+    ) -> RiskAnalysisReport:
         defense_engine = DefenseEngine(self.topology)
         mttd, mttr_factor, posture_score = defense_engine.compute_timing_metrics()
         dev_map = {d.id: d for d in self.topology.devices}
+        col_events = list(collateral_events or [])
+        active_col = [ev for ev in col_events if not ev.reverted]
+        active_col_targets = {ev.target_id for ev in active_col}
+        active_col_deps = {did for ev in active_col for did in ev.affected_device_ids}
+        active_col_tenants = {t for ev in active_col for t in ev.affected_tenants}
 
         compromised = [d for d in self.topology.devices if d.status in (DeviceStatus.COMPROMISED, DeviceStatus.ENCRYPTED)]
         degraded_or_down = [d for d in self.topology.devices if d.status in (DeviceStatus.DEGRADED, DeviceStatus.DOWN, DeviceStatus.ISOLATED)]
@@ -49,7 +60,6 @@ class RiskEngine:
         )
         backup_penalty = 2.5 if (backup_compromised and not imm_active) else 1.0
 
-        # Recursive recovery time respecting dependency DAG (evolved from Five Nodes)
         memo: Dict[str, float] = {}
 
         def recovery_time(dev_id: str, visited: set | None = None) -> float:
@@ -78,6 +88,7 @@ class RiskEngine:
 
         service_rows: List[ServiceImpactRow] = []
         total_cost = 0.0
+        collateral_cost = 0.0
         max_outage = 0.0
         unavailable_count = 0
 
@@ -98,6 +109,7 @@ class RiskEngine:
                         rto_breached=False,
                         estimated_cost_eur=0.0,
                         impacted_dependencies=[],
+                        impact_source="healthy",
                     )
                 )
                 continue
@@ -111,7 +123,24 @@ class RiskEngine:
             downtime = round(mttd + rec_hours, 2)
             cost_mult = 0.35 if only_degraded else 1.0
             svc_cost = round(downtime * svc.hourly_cost_eur * cost_mult, 2)
+
+            has_attack_cause = any(bool(dev_map[did].compromised_via) for did in hit_devs)
+            has_col_cause = any(
+                (did in active_col_deps or (did in active_col_targets and not dev_map[did].compromised_via))
+                for did in hit_devs
+            )
+            if has_attack_cause and has_col_cause:
+                impact_src = "mixed"
+            elif has_col_cause:
+                impact_src = "collateral"
+            else:
+                impact_src = "attack"
+
             total_cost += svc_cost
+            if impact_src == "collateral":
+                collateral_cost += svc_cost
+            elif impact_src == "mixed":
+                collateral_cost += round(svc_cost * 0.5, 2)
             max_outage = max(max_outage, downtime)
 
             service_rows.append(
@@ -125,15 +154,41 @@ class RiskEngine:
                     rto_breached=downtime > svc.rto_hours,
                     estimated_cost_eur=svc_cost,
                     impacted_dependencies=[dev_map[did].name for did in hit_devs],
+                    impact_source=impact_src,
                 )
             )
 
-        # Add incident response + data breach overhead if records were exposed/encrypted
+        # Active collateral SLA penalty for erroneous containment on healthy infra/accounts
+        active_healthy_col = [ev for ev in active_col if ev.was_healthy]
+        if active_healthy_col and collateral_cost == 0.0:
+            collateral_cost += round(len(active_healthy_col) * 4500.0, 2)
+            total_cost += collateral_cost
+
         ir_overhead = len(compromised) * 1800.0 + (affected_records * 0.04 if affected_records > 0 else 0.0)
         total_cost = round(total_cost + ir_overhead, 2)
+        collateral_cost = round(collateral_cost, 2)
         mttr = round(max(0.0, max_outage - mttd), 2) if max_outage > 0 else 0.0
 
-        # Defense effectiveness combines posture & containment outcome
+        # Per-tenant SLA status map
+        tenant_sla_status: Dict[str, Dict[str, Any]] = {}
+        for tenant_id in self.topology.tenants:
+            t_devs = [d for d in self.topology.devices if d.tenant_id == tenant_id and d.device_type != "internet"]
+            t_svcs = [s for s in service_rows if s.tenant_id == tenant_id]
+            avg_avail = round(sum(d.availability for d in t_devs) / len(t_devs), 1) if t_devs else 100.0
+            unavail_svcs = len([s for s in t_svcs if s.status == "unavailable"])
+            degraded_svcs = len([s for s in t_svcs if s.status == "degraded"])
+            rto_breached = any(s.rto_breached for s in t_svcs)
+            col_hit = tenant_id in active_col_tenants or any(s.impact_source in ("collateral", "mixed") for s in t_svcs)
+            sla_ok = (unavail_svcs == 0 and degraded_svcs == 0 and avg_avail >= 99.0 and not col_hit)
+            tenant_sla_status[tenant_id] = {
+                "sla_ok": sla_ok,
+                "availability_pct": avg_avail,
+                "unavailable_services": unavail_svcs,
+                "degraded_services": degraded_svcs,
+                "rto_breached": rto_breached,
+                "collateral_affected": col_hit,
+            }
+
         total_non_ext = max(1, len([d for d in self.topology.devices if d.device_type != "internet"]))
         survival_ratio = (total_non_ext - len(compromised)) / total_non_ext
         defense_effectiveness = round(min(100.0, max(0.0, (survival_ratio * 65.0) + (posture_score * 0.35))), 1)
@@ -161,6 +216,9 @@ class RiskEngine:
             mttr_hours=mttr,
             outage_duration_hours=round(max_outage, 2),
             estimated_cost_eur=total_cost,
+            collateral_downtime_cost_eur=collateral_cost,
+            collateral_events=col_events,
+            tenant_sla_status=tenant_sla_status,
             defense_effectiveness_pct=defense_effectiveness,
             business_impact_level=impact_level,
             service_rows=service_rows,

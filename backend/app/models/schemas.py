@@ -307,7 +307,48 @@ class SocAlert(BaseModel):
     mitre_id: Optional[str] = None
     iocs: List[str] = Field(default_factory=list)
     status: str = "open"  # open | investigating | contained | resolved | false_positive
+    triage_status: str = "open"  # open | investigating | dismissed_fp | escalated_tp | contained
+    is_false_positive: Optional[bool] = False
+    is_detection: bool = True
+    evidence_hints: Dict[str, Any] = Field(default_factory=dict)
+    triaged_by: Optional[str] = None
+    triage_note: Optional[str] = None
     incident_id: Optional[str] = None
+
+
+class CollateralEvent(BaseModel):
+    id: str
+    tick: int
+    timestamp: str
+    action_type: str  # isolate_host | block_ngfw | disable_account
+    target_id: str
+    target_name: str
+    was_healthy: bool
+    affected_device_ids: List[str] = Field(default_factory=list)
+    affected_tenants: List[str] = Field(default_factory=list)
+    summary: str
+    reverted: bool = False
+
+
+class ClassroomScorecard(BaseModel):
+    score: float
+    grade: str
+    mttd_ticks: Optional[float] = None
+    mttr_ticks: Optional[float] = None
+    mttd_hours: float = 0.0
+    mttr_hours: float = 0.0
+    true_positives_total: int = 0
+    false_positives_total: int = 0
+    tp_escalated_or_contained: int = 0
+    fp_dismissed_correctly: int = 0
+    fp_contained_erroneously: int = 0
+    tp_dismissed_missed: int = 0
+    compromised_isolated_count: int = 0
+    healthy_isolated_collateral_count: int = 0
+    collateral_downtime_cost_eur: float = 0.0
+    tenant_sla_summary: Dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    timeline_highlights: List[str] = Field(default_factory=list)
 
 
 class SocIncident(BaseModel):
@@ -332,6 +373,7 @@ class ServiceImpactRow(BaseModel):
     rto_breached: bool
     estimated_cost_eur: float
     impacted_dependencies: List[str]
+    impact_source: str = "healthy"  # healthy | attack | collateral | mixed
 
 
 class MonteCarloSummary(BaseModel):
@@ -355,6 +397,9 @@ class RiskAnalysisReport(BaseModel):
     mttr_hours: float
     outage_duration_hours: float
     estimated_cost_eur: float
+    collateral_downtime_cost_eur: float = 0.0
+    collateral_events: List[CollateralEvent] = Field(default_factory=list)
+    tenant_sla_status: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     defense_effectiveness_pct: float
     business_impact_level: str
     service_rows: List[ServiceImpactRow]

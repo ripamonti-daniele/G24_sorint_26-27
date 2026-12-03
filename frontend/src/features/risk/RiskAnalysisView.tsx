@@ -3,19 +3,34 @@ import type { EChartsOption } from 'echarts';
 import {
   AlertTriangle,
   BarChart3,
+  CheckCircle2,
   Clock,
   Database,
+  Download,
   Euro,
+  FileText,
   ServerCrash,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
+import { api } from '../../api/client';
 import { EChart } from '../../components/EChart';
 import { useCyberStore } from '../../store/useCyberStore';
 
 export const RiskAnalysisView: React.FC = () => {
-  const { simState, dashboard, setActiveTab } = useCyberStore();
+  const { simState, dashboard, classroom, setActiveTab, setToast, setError } = useCyberStore();
+  const isBlindTrainee = Boolean(classroom?.role === 'trainee' && !classroom.revealed);
   const report = simState?.risk_report || dashboard?.risk_report;
   const recentRuns = dashboard?.recent_simulations || [];
+
+  const handleExport = async (fmt: 'md' | 'json') => {
+    try {
+      await api.exportSimulationReport(fmt);
+      setToast(`Report post-incidente esportato in formato ${fmt.toUpperCase()}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Errore export report');
+    }
+  };
 
   const monteCarloOption = useMemo<EChartsOption>(() => {
     const bins = report?.monte_carlo.histogram_bins || [];
@@ -95,12 +110,30 @@ export const RiskAnalysisView: React.FC = () => {
             Calcolo deterministico basato su asset compromessi, grafo delle dipendenze (DAG), tempi di ripristino e simulazione Monte Carlo a {report.monte_carlo.iterations} iterazioni.
           </p>
         </div>
-        <button
-          onClick={() => setActiveTab('soc')}
-          className="px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 text-xs font-semibold"
-        >
-          Confronta Config A vs B nel SOC →
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!isBlindTrainee && (
+            <>
+              <button
+                onClick={() => handleExport('md')}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <FileText className="w-3.5 h-3.5" /> Esporta .MD
+              </button>
+              <button
+                onClick={() => handleExport('json')}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> JSON
+              </button>
+              <button
+                onClick={() => setActiveTab('soc')}
+                className="px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 text-xs font-semibold"
+              >
+                Confronta Config A vs B nel SOC →
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* KPI Cards */}
@@ -127,6 +160,91 @@ export const RiskAnalysisView: React.FC = () => {
           );
         })}
       </div>
+
+      {/* Collateral Damage Cost & Tenant SLA Status */}
+      {(Object.keys(report.tenant_sla_status || {}).length > 0 || (report.collateral_events || []).length > 0) && (
+        <div className="p-4 rounded-xl bg-[#0b1220] border border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-white">Tenant SLA Status &amp; Costo Danni Collaterali</h2>
+            <div className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-xs font-mono text-amber-300 font-bold">
+              Costo Downtime Collaterale: {(report.collateral_downtime_cost_eur ?? 0).toLocaleString('it-IT')} €
+            </div>
+          </div>
+
+          {Object.keys(report.tenant_sla_status || {}).length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {Object.entries(report.tenant_sla_status || {}).map(([tenantId, sla]) => (
+                <div
+                  key={tenantId}
+                  className={`p-3 rounded-lg border text-xs ${
+                    !sla.sla_ok
+                      ? 'bg-red-950/15 border-red-500/35'
+                      : sla.collateral_affected
+                      ? 'bg-amber-950/15 border-amber-500/35'
+                      : 'bg-emerald-950/10 border-emerald-500/30'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-bold text-indigo-300">{tenantId}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold flex items-center gap-1 ${
+                        sla.sla_ok
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-red-500/20 text-red-300'
+                      }`}
+                    >
+                      {sla.sla_ok ? <CheckCircle2 className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                      {sla.sla_ok ? 'SLA OK' : 'SLA VIOLATO'}
+                    </span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] font-mono text-slate-300">
+                    <span>Avail: {sla.availability_pct}%</span>
+                    <span>Down/Deg: {sla.unavailable_services}/{sla.degraded_services}</span>
+                  </div>
+                  {sla.collateral_affected && (
+                    <div className="mt-1.5 text-[10px] font-semibold text-amber-300">
+                      ⚠ Impattato da contenimento collaterale
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(report.collateral_events || []).length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-400 border-b border-slate-800">
+                    <th className="pb-1.5">Azione</th>
+                    <th className="pb-1.5">Target</th>
+                    <th className="pb-1.5">Tenant Impattati</th>
+                    <th className="pb-1.5">Dettaglio</th>
+                    <th className="pb-1.5 text-right">Stato</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {(report.collateral_events || []).map((ce) => (
+                    <tr key={ce.id}>
+                      <td className="py-1.5 font-mono text-amber-300 uppercase">{ce.action_type}</td>
+                      <td className="py-1.5 text-white font-semibold">{ce.target_name}</td>
+                      <td className="py-1.5 font-mono text-indigo-300">{ce.affected_tenants.join(', ') || '—'}</td>
+                      <td className="py-1.5 text-slate-400">{ce.summary}</td>
+                      <td className="py-1.5 text-right font-mono">
+                        {ce.reverted ? (
+                          <span className="text-emerald-400">ROLLBACK OK</span>
+                        ) : (
+                          <span className="text-red-400">ATTIVO</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -176,7 +294,14 @@ export const RiskAnalysisView: React.FC = () => {
             <tbody className="divide-y divide-slate-800/60">
               {report.service_rows.map((row) => (
                 <tr key={row.service_id} className="hover:bg-slate-800/30">
-                  <td className="py-2 font-semibold text-white">{row.service_name}</td>
+                  <td className="py-2 font-semibold text-white">
+                    {row.service_name}
+                    {(row.impact_source === 'collateral' || row.impact_source === 'mixed') && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 text-[9px] font-mono uppercase">
+                        {row.impact_source}
+                      </span>
+                    )}
+                  </td>
                   <td className="py-2 font-mono text-indigo-300">{row.tenant_id}</td>
                   <td className="py-2">
                     <span

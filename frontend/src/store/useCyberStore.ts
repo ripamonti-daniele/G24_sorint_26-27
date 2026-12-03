@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import {
   api,
+  ApiError,
   createSimulationSocket,
   getStoredToken,
+  setStoredInstructorKey,
   setStoredToken,
 } from '../api/client';
 import type {
@@ -10,6 +12,7 @@ import type {
   AttackChain,
   AttackDefinition,
   AuthUser,
+  ClassroomStatus,
   DashboardSummary,
   DeviceTemplate,
   SimulationState,
@@ -56,6 +59,14 @@ interface CyberStore {
   topologies: TopologySummary[];
   preselectedAttackId: string | null;
   setPreselectedAttackId: (id: string | null) => void;
+
+  // Blind SOC Classroom
+  classroom: ClassroomStatus | null;
+  refreshClassroom: () => Promise<void>;
+  createRoom: (displayName?: string) => Promise<{ room_code: string; instructor_key: string }>;
+  joinRoom: (roomCode: string, displayName?: string) => Promise<void>;
+  leaveRoom: () => Promise<void>;
+  revealRoom: () => Promise<void>;
 
   init: () => Promise<void>;
   refreshDashboard: () => Promise<void>;
@@ -124,9 +135,13 @@ async function connectSimulationWs(
       }
     });
     socketInstance = ws;
-  } catch {
+  } catch (err) {
     if (myEpoch !== wsConnectEpoch) return;
     onStatusChange(false);
+    if (err instanceof ApiError && err.status === 401) {
+      wsReconnectAttempt = 0;
+      return;
+    }
     if (reconnectTimer === null) {
       const delay = Math.min(30000, 2000 * Math.pow(2, wsReconnectAttempt));
       wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 5);
@@ -177,8 +192,17 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
   preselectedAttackId: null,
   setPreselectedAttackId: (id) => set({ preselectedAttackId: id }),
 
+  classroom: null,
+
   applySimState: (state) => {
-    set({ simState: state });
+    const prevTab = get().activeTab;
+    const cls = state.classroom ?? null;
+    const isBlindTrainee = Boolean(cls && cls.role === 'trainee' && !cls.revealed);
+    set({
+      simState: state,
+      classroom: cls,
+      ...(isBlindTrainee && prevTab === 'simulator' ? { activeTab: 'soc' } : {}),
+    });
     api.getDashboard().then((dash) => set({ dashboard: dash })).catch(() => {});
   },
 
@@ -193,6 +217,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       if (restored.restored && restored.state) {
         set({
           simState: restored.state,
+          classroom: restored.state.classroom ?? null,
           activeTab: (restored.active_tab as ActiveTab) || 'dashboard',
           lastSyncedAt: restored.last_synced_at,
         });
@@ -254,9 +279,11 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       // ignore
     }
     setStoredToken(null);
+    setStoredInstructorKey(null);
     set({
       user: null,
       guestMode: false,
+      classroom: null,
       lastSyncedAt: null,
       toast: 'Disconnesso. Accedi per sincronizzare il tuo workspace.',
     });
@@ -323,6 +350,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
           if (restored.restored && restored.state) {
             set({
               simState: restored.state,
+              classroom: restored.state.classroom ?? null,
               activeTab: (restored.active_tab as ActiveTab) || 'dashboard',
               lastSyncedAt: restored.last_synced_at,
             });
@@ -343,6 +371,7 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
       set({
         authChecked: true,
         simState: state,
+        classroom: state.classroom ?? null,
         dashboard: dash,
         deviceCatalog: devCat.devices,
         attacks: atkCat.attacks,
@@ -388,6 +417,57 @@ export const useCyberStore = create<CyberStore>((set, get) => ({
   refreshTopologies: async () => {
     const res = await api.getTopologies();
     set({ topologies: res.topologies });
+  },
+
+  refreshClassroom: async () => {
+    try {
+      const cls = await api.getClassroomStatus();
+      set({ classroom: cls });
+    } catch {
+      // ignore
+    }
+  },
+
+  createRoom: async (displayName = 'Instructor') => {
+    const res = await api.createClassroom(displayName);
+    setStoredInstructorKey(res.instructor_key);
+    get().applySimState(res.state);
+    await Promise.all([get().refreshDashboard(), get().refreshTopologies()]);
+    set({
+      toast: `Stanza Blind SOC ${res.room_code} creata (ruolo Instructor). Condividi il codice con l'aula.`,
+    });
+    return { room_code: res.room_code, instructor_key: res.instructor_key };
+  },
+
+  joinRoom: async (roomCode, displayName = 'SOC Analyst') => {
+    const res = await api.joinClassroom(roomCode, displayName);
+    setStoredInstructorKey(null);
+    get().applySimState(res.state);
+    set({
+      activeTab: res.role === 'trainee' && !res.revealed ? 'soc' : get().activeTab,
+      toast:
+        res.role === 'instructor'
+          ? `Riconnesso alla stanza ${res.room_code} come Instructor.`
+          : `Entrato nella stanza Blind SOC ${res.room_code} come Trainee. Analizza gli alert nella SOC Console!`,
+    });
+    await get().refreshDashboard();
+  },
+
+  leaveRoom: async () => {
+    const res = await api.leaveClassroom();
+    setStoredInstructorKey(null);
+    get().applySimState(res.state);
+    await Promise.all([get().refreshDashboard(), get().refreshTopologies(), get().refreshChains()]);
+    set({ toast: 'Sei uscito dalla stanza aula. Workspace personale ripristinato.' });
+  },
+
+  revealRoom: async () => {
+    const code = get().classroom?.room_code;
+    const res = await api.revealClassroom(code || undefined);
+    get().applySimState(res.state);
+    set({
+      toast: 'Debriefing sbloccato: truth, falsi positivi e pagella (0-100) ora visibili a tutta l’aula!',
+    });
   },
 
   saveTopologyToLab: async (topo) => {

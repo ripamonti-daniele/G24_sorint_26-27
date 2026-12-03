@@ -19,8 +19,9 @@ Progetto/
 │   │   ├── models/
 │   │   │   ├── device_catalog.py        # 55 template dispositivi enterprise
 │   │   │   └── schemas.py               # Modelli Pydantic v2
-│   │   └── topologies/sorint_msp.py     # Topologia preconfigurata MSP (13 zone, 10 VLAN, 36 dispositivi + Internet)
-│   ├── tests/test_cyber_range_e2e.py    # Suite E2E certificata (TEST 1 – TEST 21)
+│   │   ├── topologies/sorint_msp.py     # Topologia preconfigurata MSP (13 zone, 10 VLAN, 36 dispositivi + Internet)
+│   │   └── engines/classroom_engine.py  # Blind SOC ClassroomManager, anti-spoiler, scorecard & report export
+│   ├── tests/test_cyber_range_e2e.py    # Suite E2E certificata (TEST 1 – TEST 26)
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/
@@ -63,3 +64,11 @@ Progetto/
 | `REQUIRE_AUTH` | `false` | Se `true`, impone autenticazione Bearer su tutte le API operative e WS. |
 | `ENABLE_DOCS` | `!REQUIRE_AUTH` | Espone o nasconde `/docs`, `/redoc` e `/openapi.json`. |
 | `TRUSTED_PROXY_HOPS` | `1` su Railway / `0` locale | Numero di hop reverse proxy affidabili da destra in `X-Forwarded-For`. |
+| `RATE_LIMIT_SCALE` | `1.0` (`0.5`–`20.0`) | Moltiplicatore dei limiti rate limiting IP per laboratori d'aula dietro NAT singolo (esposto in `/api/health`). |
+
+## Modalità Aula v3.0 (Blind SOC, Alert Fatigue & Danni Collaterali)
+
+- **Blind SOC (`ClassroomManager`)**: stanze condivise identificate da codice `SRN-XXXX` e segreto `instructor_key`; l'Instructor orchestra attacchi, rumore e reset mentre i Trainee operano in sola telemetria difensiva (`403` server-side sulle rotte offensive/topologia/noise e sanitizzazione anti-spoiler di `SocAlert`, `SimulationState` e payload WebSocket).
+- **Alert Fatigue**: 4 livelli di rumore (`off`, `low`, `medium`, `high`) con 14 template realistici MSP e `noise_seed` opzionale deterministico; i Trainee eseguono triage (`open`, `investigating`, `dismissed_fp`, `escalated_tp`) con `evidence_hints` strutturati.
+- **Danni Collaterali & Rollback**: `isolate`, `block-ngfw` e `disable-account` propagano downtime sui workload dipendenti (`CollateralEvent`, `collateral_downtime_cost_eur`, `tenant_sla_status`) quando colpiscono nodi/servizi sani o condivisi; le azioni `unisolate`, `unblock-ngfw` e `enable-account` ripristinano stato e SLA.
+- **Debriefing & Export**: `POST /api/classroom/reveal` calcola la pagella `0–100` (`ClassroomScorecard`) e sblocca `GET /api/simulation/report/export?format=json|md`.

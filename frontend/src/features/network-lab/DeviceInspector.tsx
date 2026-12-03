@@ -30,6 +30,7 @@ interface DeviceInspectorProps {
   onChange: (updated: Device) => void;
   onDelete: (deviceId: string) => void;
   onClose: () => void;
+  readOnly?: boolean;
 }
 
 export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
@@ -40,6 +41,7 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
   onChange,
   onDelete,
   onClose,
+  readOnly = false,
 }) => {
   const { applySimState, setToast, setError, setActiveTab } = useCyberStore();
   const [tab, setTab] = useState<'net' | 'svc' | 'sec' | 'acl'>('net');
@@ -68,10 +70,12 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
   const stStyle = STATUS_STYLES[device.status] || STATUS_STYLES.healthy;
 
   const updateField = <K extends keyof Device>(key: K, value: Device[K]) => {
+    if (readOnly) return;
     onChange({ ...device, [key]: value });
   };
 
   const toggleProtection = (key: keyof Device['protections']) => {
+    if (readOnly) return;
     onChange({
       ...device,
       protections: { ...device.protections, [key]: !device.protections[key] },
@@ -135,11 +139,15 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
   const handleSocIsolateOrRestore = async () => {
     try {
       if (device.status === 'isolated') {
-        const res = await api.socRestore(device.id);
+        const res = await api.socUnisolate(device.id);
         setToast(res.message);
       } else {
         const res = await api.socIsolate(device.id);
-        setToast(res.message);
+        setToast(
+          res.collateral_damage
+            ? `${res.message} ⚠ Danno collaterale su ${res.collateral_damage.affected_device_ids.length} workload`
+            : res.message
+        );
       }
       applySimState(await api.getState());
     } catch (e) {
@@ -218,6 +226,12 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
 
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
+        {readOnly && (
+          <div className="px-2.5 py-1.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300 font-semibold">
+            Sola Lettura (Blind SOC) — Solo azioni di contenimento SOC consentite
+          </div>
+        )}
+        <fieldset disabled={readOnly} className="space-y-3 min-w-0">
         {tab === 'net' && (
           <div className="space-y-2.5">
             <div>
@@ -814,11 +828,12 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
             </div>
           </div>
         )}
+        </fieldset>
       </div>
 
       {/* Footer Quick Actions */}
       <div className="p-3 border-t border-slate-800 bg-[#070d19] space-y-2">
-        <div className="grid grid-cols-2 gap-2">
+        <div className={readOnly ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}>
           <button
             onClick={handleSocIsolateOrRestore}
             className={`py-1.5 px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border ${
@@ -829,7 +844,7 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
           >
             {device.status === 'isolated' ? (
               <>
-                <Unlock className="w-3.5 h-3.5" /> Ripristina Host
+                <Unlock className="w-3.5 h-3.5" /> Rimuovi Isolamento
               </>
             ) : (
               <>
@@ -837,19 +852,23 @@ export const DeviceInspector: React.FC<DeviceInspectorProps> = ({
               </>
             )}
           </button>
-          <button
-            onClick={() => setActiveTab('simulator')}
-            className="py-1.5 px-2 rounded-lg text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300"
-          >
-            Simula Attacco →
-          </button>
+          {!readOnly && (
+            <button
+              onClick={() => setActiveTab('simulator')}
+              className="py-1.5 px-2 rounded-lg text-xs font-semibold bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300"
+            >
+              Simula Attacco →
+            </button>
+          )}
         </div>
-        <button
-          onClick={() => onDelete(device.id)}
-          className="w-full py-1.5 rounded-lg text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 flex items-center justify-center gap-1.5"
-        >
-          <Trash2 className="w-3.5 h-3.5" /> Elimina Dispositivo dalla Topologia
-        </button>
+        {!readOnly && (
+          <button
+            onClick={() => onDelete(device.id)}
+            className="w-full py-1.5 rounded-lg text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 flex items-center justify-center gap-1.5"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Elimina Dispositivo dalla Topologia
+          </button>
+        )}
       </div>
     </div>
   );

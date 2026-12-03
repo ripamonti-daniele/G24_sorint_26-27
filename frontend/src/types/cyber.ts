@@ -305,7 +305,87 @@ export interface SocAlert {
   mitre_id?: string | null;
   iocs: string[];
   status: string;
+  triage_status?: 'open' | 'investigating' | 'dismissed_fp' | 'escalated_tp' | 'contained' | string;
+  is_false_positive?: boolean | null;
+  is_detection?: boolean;
+  evidence_hints?: Record<string, unknown>;
+  triaged_by?: string | null;
+  triage_note?: string | null;
   incident_id?: string | null;
+}
+
+export interface CollateralEvent {
+  id: string;
+  tick: number;
+  timestamp: string;
+  action_type: string;
+  target_id: string;
+  target_name: string;
+  was_healthy: boolean;
+  affected_device_ids: string[];
+  affected_tenants: string[];
+  summary: string;
+  reverted: boolean;
+}
+
+export interface TenantSlaStatus {
+  sla_ok: boolean;
+  availability_pct: number;
+  unavailable_services: number;
+  degraded_services: number;
+  rto_breached: boolean;
+  collateral_affected: boolean;
+}
+
+export interface ClassroomScorecard {
+  score: number;
+  grade: string;
+  mttd_ticks?: number | null;
+  mttr_ticks?: number | null;
+  mttd_hours: number;
+  mttr_hours: number;
+  true_positives_total: number;
+  false_positives_total: number;
+  tp_escalated_or_contained: number;
+  fp_dismissed_correctly: number;
+  fp_contained_erroneously: number;
+  tp_dismissed_missed: number;
+  compromised_isolated_count: number;
+  healthy_isolated_collateral_count: number;
+  collateral_downtime_cost_eur: number;
+  tenant_sla_summary: Record<string, TenantSlaStatus>;
+  summary: string;
+  timeline_highlights: string[];
+}
+
+export interface ClassroomStatus {
+  role: 'solo' | 'instructor' | 'trainee';
+  room_code?: string | null;
+  instructor_name?: string;
+  blind_active: boolean;
+  revealed: boolean;
+  participants_count: number;
+  trainees: { display_name: string; joined_at: string }[];
+  noise_level?: 'off' | 'low' | 'medium' | 'high' | null;
+  scorecard?: ClassroomScorecard | null;
+  revealed_truth?: {
+    attack_id?: string | null;
+    chain_id?: string | null;
+    scenario_name?: string | null;
+    noise_level?: string | null;
+  } | null;
+}
+
+export interface TriageLogEntry {
+  tick: number;
+  timestamp: string;
+  actor: string;
+  action: string;
+  target_id: string;
+  device_id?: string | null;
+  was_healthy?: boolean;
+  was_fp?: boolean;
+  note?: string | null;
 }
 
 export interface SocIncident {
@@ -340,6 +420,7 @@ export interface ServiceImpactRow {
   rto_breached: boolean;
   estimated_cost_eur: number;
   impacted_dependencies: string[];
+  impact_source?: 'healthy' | 'attack' | 'collateral' | 'mixed';
 }
 
 export interface MonteCarloSummary {
@@ -363,6 +444,9 @@ export interface RiskAnalysisReport {
   mttr_hours: number;
   outage_duration_hours: number;
   estimated_cost_eur: number;
+  collateral_downtime_cost_eur?: number;
+  collateral_events?: CollateralEvent[];
+  tenant_sla_status?: Record<string, TenantSlaStatus>;
   defense_effectiveness_pct: number;
   business_impact_level: string;
   service_rows: ServiceImpactRow[];
@@ -389,13 +473,16 @@ export interface SimulationState {
   pending_steps: number;
   current_attack_id?: string | null;
   current_chain_id?: string | null;
+  noise_level?: string | null;
   topology: Topology;
   events: SimulationEvent[];
   alerts: SocAlert[];
   incidents: SocIncident[];
   system_logs: SystemLog[];
+  triage_log?: TriageLogEntry[];
   active_edges: { source: string; target: string; blocked: string }[];
   risk_report: RiskAnalysisReport;
+  classroom?: ClassroomStatus;
 }
 
 export interface DashboardSummary {

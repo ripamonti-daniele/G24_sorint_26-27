@@ -48,6 +48,8 @@ class SimulationEngine:
         self.pending_steps: List[Dict[str, Any]] = []
         self.current_attack_id: Optional[str] = None
         self.current_chain_id: Optional[str] = None
+        self.current_scenario_name: Optional[str] = None
+        self.last_comparison: Optional[Dict[str, Any]] = None
         self.compromised_credentials: set[str] = set()
         self.failed_chain_targets: set[str] = set()
         self.active_edges: List[Dict[str, str]] = []
@@ -68,6 +70,8 @@ class SimulationEngine:
         self.pending_steps = []
         self.current_attack_id = None
         self.current_chain_id = None
+        self.current_scenario_name = None
+        self.last_comparison = None
         self.compromised_credentials = set()
         self.failed_chain_targets = set()
         self.active_edges = []
@@ -116,6 +120,7 @@ class SimulationEngine:
         if reset_first:
             self.reset()
         self.current_attack_id = attack_id
+        self.current_scenario_name = ATTACK_BY_ID[attack_id].name
         self.status = "running"
         self.pending_steps = [
             {
@@ -144,6 +149,7 @@ class SimulationEngine:
         if reset_first:
             self.reset()
         self.current_chain_id = chain.id
+        self.current_scenario_name = chain.name
         self.status = "running"
         self.pending_steps = []
         for step in sorted(chain.steps, key=lambda s: s.step_order):
@@ -234,6 +240,16 @@ class SimulationEngine:
                 target_ip=dst.ip,
                 mitre_id=attack.mitre_techniques[0] if attack.mitre_techniques else None,
                 iocs=attack.iocs[:2],
+                is_false_positive=False,
+                is_detection=True,
+                evidence_hints={
+                    "category": attack.category,
+                    "source_vlan": src.vlan_id,
+                    "target_vlan": dst.vlan_id,
+                    "ports": attack.required_ports,
+                    "blocked": blocked,
+                    "summary": f"Attività anomala da {src.ip or src.id} verso {dst.ip or dst.id} rilevata da {primary_tool}.",
+                },
             )
 
         if blocked:
@@ -392,6 +408,14 @@ class SimulationEngine:
                             source_ip=curr.ip,
                             target_ip=neighbor.ip,
                             mitre_id="T1021",
+                            is_false_positive=False,
+                            is_detection=True,
+                            evidence_hints={
+                                "source_vlan": curr.vlan_id,
+                                "target_vlan": neighbor.vlan_id,
+                                "hops": reach_res.hops,
+                                "summary": f"Connessione est-ovest sospetta verso {neighbor.name} ({neighbor.ip}).",
+                            },
                         )
                     queue.append(neighbor)
 
@@ -442,6 +466,8 @@ class SimulationEngine:
             return self.get_state()
 
         self.tick += 1
+        if self.soc_engine.noise_level != "off":
+            self.soc_engine.generate_noise_alerts(tick=self.tick)
         item = self.pending_steps.pop(0)
         kind = item["kind"]
         attack = ATTACK_BY_ID.get(item["attack_id"])
@@ -539,7 +565,10 @@ class SimulationEngine:
 
         if not self.pending_steps:
             self.status = "completed"
-            report = self.risk_engine.calculate_report(self.simulation_id)
+            report = self.risk_engine.calculate_report(
+                self.simulation_id,
+                collateral_events=self.soc_engine.collateral_events,
+            )
             self._emit(
                 "summary",
                 Severity.HIGH if report.compromised_devices > 0 else Severity.LOW,
@@ -633,7 +662,10 @@ class SimulationEngine:
         )
 
     def get_state(self) -> Dict[str, Any]:
-        risk = self.risk_engine.calculate_report(self.simulation_id)
+        risk = self.risk_engine.calculate_report(
+            self.simulation_id,
+            collateral_events=self.soc_engine.collateral_events,
+        )
         return {
             "simulation_id": self.simulation_id,
             "status": self.status,
@@ -642,11 +674,13 @@ class SimulationEngine:
             "pending_steps": len(self.pending_steps),
             "current_attack_id": self.current_attack_id,
             "current_chain_id": self.current_chain_id,
+            "noise_level": self.soc_engine.noise_level,
             "topology": self.topology.model_dump(),
             "events": [e.model_dump() for e in self.events],
             "alerts": [a.model_dump() for a in self.soc_engine.alerts],
             "incidents": [i.model_dump() for i in self.soc_engine.incidents],
             "system_logs": self.soc_engine.system_logs[:100],
+            "triage_log": self.soc_engine.triage_log[:100],
             "active_edges": self.active_edges,
             "risk_report": risk.model_dump(),
         }

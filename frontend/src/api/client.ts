@@ -4,6 +4,9 @@ import type {
   AttackDefinition,
   AuthResponse,
   AuthUser,
+  ClassroomScorecard,
+  ClassroomStatus,
+  CollateralEvent,
   ComparisonResult,
   DashboardSummary,
   DeviceTemplate,
@@ -13,14 +16,25 @@ import type {
   QuizQuestion,
   ReachabilityResult,
   SimulationState,
+  SocAlert,
   SyncStatusResponse,
   Topology,
   TopologySummary,
 } from '../types/cyber';
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 const API_BASE = import.meta.env.VITE_API_URL || '';
 const TOKEN_STORAGE_KEY = 'ecr_auth_token';
 const SESSION_STORAGE_KEY = 'ecr_session_id';
+const INSTRUCTOR_KEY_STORAGE = 'ecr_instructor_key';
 
 export function getOrCreateSessionId(): string {
   try {
@@ -56,15 +70,35 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+export function getStoredInstructorKey(): string | null {
+  try {
+    return sessionStorage.getItem(INSTRUCTOR_KEY_STORAGE);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredInstructorKey(key: string | null): void {
+  try {
+    if (key) sessionStorage.setItem(INSTRUCTOR_KEY_STORAGE, key);
+    else sessionStorage.removeItem(INSTRUCTOR_KEY_STORAGE);
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const token = getStoredToken();
   const sessionId = getOrCreateSessionId();
+  const instructorKey = getStoredInstructorKey();
   const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+  const instHeader: Record<string, string> = instructorKey ? { 'X-Instructor-Key': instructorKey } : {};
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
       'X-Session-Id': sessionId,
       ...authHeader,
+      ...instHeader,
       ...(options?.headers || {}),
     },
     ...options,
@@ -77,7 +111,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -264,7 +298,15 @@ export const api = {
       body: JSON.stringify({ status, note }),
     }),
   socIsolate: (device_id: string) =>
-    request<{ ok: boolean; message: string }>('/api/soc/actions/isolate', {
+    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null }>(
+      '/api/soc/actions/isolate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ device_id }),
+      }
+    ),
+  socUnisolate: (device_id: string) =>
+    request<{ ok: boolean; message: string }>('/api/soc/unisolate', {
       method: 'POST',
       body: JSON.stringify({ device_id }),
     }),
@@ -274,14 +316,43 @@ export const api = {
     dst_cidr?: string;
     port?: string;
   }) =>
-    request<{ ok: boolean; message: string }>('/api/soc/actions/block', {
+    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null }>(
+      '/api/soc/actions/block',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  socUnblock: (rule_id: string, firewall_id?: string) =>
+    request<{ ok: boolean; message: string }>('/api/soc/unblock-ngfw', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ rule_id, firewall_id }),
     }),
   socDisableAccount: (device_id: string, username: string) =>
-    request<{ ok: boolean; message: string }>('/api/soc/actions/disable-account', {
+    request<{ ok: boolean; message: string; collateral_damage?: CollateralEvent | null }>(
+      '/api/soc/actions/disable-account',
+      {
+        method: 'POST',
+        body: JSON.stringify({ device_id, username }),
+      }
+    ),
+  socEnableAccount: (device_id: string, username: string) =>
+    request<{ ok: boolean; message: string }>('/api/soc/enable-account', {
       method: 'POST',
       body: JSON.stringify({ device_id, username }),
+    }),
+  configureNoise: (noise_level: 'off' | 'low' | 'medium' | 'high', seed?: number | null) =>
+    request<{ ok: boolean; noise_level: string; generated_count: number; state: SimulationState }>(
+      '/api/soc/noise',
+      {
+        method: 'POST',
+        body: JSON.stringify({ noise_level, seed: seed ?? null }),
+      }
+    ),
+  triageAlert: (alertId: string, action: 'investigating' | 'dismissed_fp' | 'escalated_tp', note?: string) =>
+    request<{ ok: boolean; alert: SocAlert }>(`/api/soc/alerts/${alertId}/triage`, {
+      method: 'POST',
+      body: JSON.stringify({ action, note }),
     }),
   socScan: (target_device_id?: string | null) =>
     request<{ ok: boolean; count: number; message: string; findings: unknown[] }>(
@@ -300,6 +371,80 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ device_id }),
     }),
+
+  // Classroom / Blind SOC
+  createClassroom: (display_name = 'Instructor') =>
+    request<{
+      ok: boolean;
+      room_code: string;
+      instructor_key: string;
+      role: 'instructor';
+      blind_active: boolean;
+      revealed: boolean;
+      state: SimulationState;
+    }>('/api/classroom/create', {
+      method: 'POST',
+      body: JSON.stringify({ display_name }),
+    }),
+  joinClassroom: (room_code: string, display_name = 'SOC Analyst') =>
+    request<{
+      ok: boolean;
+      room_code: string;
+      role: 'instructor' | 'trainee';
+      blind_active: boolean;
+      revealed: boolean;
+      state: SimulationState;
+    }>('/api/classroom/join', {
+      method: 'POST',
+      body: JSON.stringify({ room_code, display_name }),
+    }),
+  leaveClassroom: () =>
+    request<{ ok: boolean; role: 'solo'; state: SimulationState }>('/api/classroom/leave', {
+      method: 'POST',
+    }),
+  revealClassroom: (room_code?: string) =>
+    request<{
+      ok: boolean;
+      room_code: string;
+      revealed: boolean;
+      scorecard: ClassroomScorecard;
+      state: SimulationState;
+    }>('/api/classroom/reveal', {
+      method: 'POST',
+      body: JSON.stringify({ room_code }),
+    }),
+  getClassroomStatus: () => request<ClassroomStatus>('/api/classroom/status'),
+
+  // Export Incident / Debriefing Report
+  exportSimulationReport: async (format: 'json' | 'md') => {
+    const token = getStoredToken();
+    const sessionId = getOrCreateSessionId();
+    const res = await fetch(`${API_BASE}/api/simulation/report/export?format=${format}`, {
+      headers: {
+        'X-Session-Id': sessionId,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+    if (!res.ok) {
+      let detail = `Errore export HTTP ${res.status}`;
+      try {
+        const d = await res.json();
+        detail = d.detail || detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(detail, res.status);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `incident-report.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 
   // Academy
   getAcademyModules: () =>

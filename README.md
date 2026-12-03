@@ -8,7 +8,7 @@ Piattaforma interattiva full-stack per la simulazione deterministica di infrastr
 
 ## Architettura Principale
 
-- **Backend**: Python 3.12, FastAPI, WebSocket (`/ws/simulation/active?ticket=...` autenticato tramite ticket monouso `POST /api/ws/ticket`), NetworkX, Pydantic v2, SQLAlchemy 2.0 (PostgreSQL con fallback automatico su SQLite locale).
+- **Backend**: Python 3.12, FastAPI, WebSocket (`/ws/simulation/active?ticket=...` autenticato tramite ticket monouso `POST /api/ws/ticket`), Modalità Aula **Blind SOC** (`/api/classroom/*`), **Alert Fatigue & Triage** (`/api/soc/noise`, `/api/soc/alerts/{id}/triage`), **Danni Collaterali Reversibili**, Export Report (`/api/simulation/report/export`), NetworkX, Pydantic v2, SQLAlchemy 2.0 (PostgreSQL con fallback automatico su SQLite locale).
 - **Frontend**: React 18, TypeScript, Vite, Tailwind CSS v4, React Flow (`@xyflow/react`), Apache ECharts, Lucide Icons, Zustand.
 - **Motori Indipendenti (`backend/app/engines/`)**:
   - `network_engine.py`: Valutazione deterministica L2/L3 (IPv4/CIDR, VLAN access/trunk/isolate, default gateway, tabelle di routing, regole Firewall/NGFW, segmentazione multi-tenant, Zero Trust).
@@ -83,12 +83,13 @@ docker compose up --build
 | `REQUIRE_AUTH` | `false` | Se `true`, richiede JWT su tutte le API operative e WebSocket disabilitando la Modalità Ospite. |
 | `ENABLE_DOCS` | `true` se `REQUIRE_AUTH=false`, altrimenti `false` | Abilita/disabilita `/docs`, `/redoc`, `/openapi.json` e il relativo link in `/about`. |
 | `TRUSTED_PROXY_HOPS` | `1` su Railway, `0` in locale | Numero di reverse proxy fidati da destra in `X-Forwarded-For` per il rate limiter IP. |
+| `RATE_LIMIT_SCALE` | `1.0` (clamp `0.5–20.0`) | Moltiplicatore limiti rate-limit per IP (utile per aule numerose dietro NAT condiviso). |
 
 ---
 
-## Esecuzione Test Automatici (TEST 1 – TEST 21)
+## Esecuzione Test Automatici (TEST 1 – TEST 26)
 
 ```powershell
 python -m pytest backend/tests/test_cyber_range_e2e.py -v
 ```
-Copre tutti i 12 casi obbligatori della specifica (creazione rete, VLAN/subnet, raggiungibilità L2/L3, DDoS, Ransomware + propagazione, Network Segmentation, rilevamento SOC, isolamento SOC, confronto A/B, persistenza topologia, quiz Academy e attacco multi-tenant), CRUD custom chain, ticket WebSocket monouso, isolamento pool autenticati/ospiti, rate limiting proxy-aware e `ENABLE_DOCS`.
+Copre tutti i 12 casi obbligatori della specifica più CRUD custom chain, ticket WebSocket monouso, pool autenticati/ospiti separati, rate limiting proxy-aware (`RATE_LIMIT_SCALE`), `ENABLE_DOCS`, modalità aula **Blind SOC** anti-spoiler + Debriefing Scorecard, Alert Fatigue deterministico + triage TP/FP, danni collaterali reversibili, export report `.json`/`.md` e sincronizzazione WS live Instructor↔Trainee.
